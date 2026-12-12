@@ -2,11 +2,6 @@ import igl
 import numpy as np
 from scipy import ndimage
 
-vertices = None
-faces = None
-mean_curvatures = None
-local_thicknesses = None
-
 
 def voxelize(V, F, h, chunk=2_000_000):
     vmin = V.min(axis=0)
@@ -133,15 +128,14 @@ def compute_mean_curvature(V, F, radius=5):
 
 
 def load_mesh_data(filepath):
-    global vertices
-    global faces
-    global mean_curvatures
-    global local_thicknesses
-
     # Load in triangle mesh and store its vertices and faces
     vertices, faces = igl.read_triangle_mesh(filepath)
 
-    mean_curvatures = compute_mean_curvature(vertices, faces)
+    diag = np.linalg.norm(vertices.max(axis=0) - vertices.min(axis=0))
+
+    mean_curvatures = compute_mean_curvature(vertices, faces) * diag
 
     # Local thickness = diameter of largest inscribed sphere at each vertex
-    local_thicknesses = compute_local_thickness(vertices, faces)
+    local_thicknesses = compute_local_thickness(vertices, faces) / diag
+
+    return vertices, faces, mean_curvatures, local_thicknesses
