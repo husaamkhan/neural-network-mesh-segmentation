@@ -1,6 +1,11 @@
 import igl
 import numpy as np
-from scipy import ndimage
+from scipy import ndimage, sparse
+
+# Neighborhood sizes for the "difference from surroundings" features,
+# as a fraction of the mesh diagonal (so they mean the same on dense and coarse meshes)
+NEIGHBOR_SCALES = (0.02, 0.06)
+BASE_FEATURES = ["mean curvature", "local thickness"]
 
 
 def voxelize(V, F, h, chunk=2_000_000):
@@ -128,7 +133,7 @@ def compute_mean_curvature(V, F, radius=5):
 
 
 def load_mesh_data(filepath):
-    # Load in triangle mesh and store its vertices and faces
+    # Load the triangle mesh
     vertices, faces = igl.read_triangle_mesh(filepath)
 
     diag = np.linalg.norm(vertices.max(axis=0) - vertices.min(axis=0))
@@ -139,3 +144,80 @@ def load_mesh_data(filepath):
     local_thicknesses = compute_local_thickness(vertices, faces) / diag
 
     return vertices, faces, mean_curvatures, local_thicknesses
+
+
+# ---------------------------------------------------------------- neighbor features
+def vertex_adjacency(faces, n):
+    """Sparse (n, n) matrix with 1 where two vertices share an edge."""
+    f = faces
+    i = np.concatenate([f[:, 0], f[:, 1], f[:, 2], f[:, 1], f[:, 2], f[:, 0]])
+    j = np.concatenate([f[:, 1], f[:, 2], f[:, 0], f[:, 0], f[:, 1], f[:, 2]])
+    A = sparse.coo_matrix(
+        (np.ones(len(i), dtype=np.float32), (i, j)), shape=(n, n)
+    ).tocsr()
+    A.data = np.ones_like(A.data)  # an edge shared by two faces was counted twice
+    return A
+
+
+def feature_names(use_neighbors):
+    names = list(BASE_FEATURES)
+    if not use_neighbors:
+        return names
+    for s in NEIGHBOR_SCALES:
+        names += [f"{n} minus local mean (radius {s:g} of size)" for n in BASE_FEATURES]
+    names += [f"{n}, avg change to neighbors" for n in BASE_FEATURES]
+    return names
+
+
+def build_features(V, A, x, use_neighbors=True):
+    """
+    Turn the two per-vertex values into features that describe how each vertex
+    differs from its surroundings.
+      V: (n, 3) vertex positions     A: vertex adjacency from vertex_adjacency()
+      x: (n, 2) array of [mean curvature, local thickness]
+    Returns (n, k) float32 array with columns, in order:
+      - the two values themselves
+      - for each scale in NEIGHBOR_SCALES: value minus the average over that neighborhood
+      - average absolute difference between the value and its direct neighbors
+    Vertices with non-finite values are filled with the median here so they do not
+    spread NaN to neighbors. Callers should drop those vertices afterwards.
+    """
+    if not use_neighbors:
+        return x.astype(np.float32)
+
+    n = len(x)
+    finite = np.isfinite(x)
+    fill = np.nanmedian(np.where(finite, x, np.nan), axis=0)
+    xc = np.where(finite, x, fill).astype(np.float32)
+
+    coo = A.tocoo()
+    deg = np.asarray(A.sum(axis=1)).ravel().astype(np.float32)
+    upper = coo.row < coo.col  # each edge once
+    edge_len = np.linalg.norm(V[coo.row[upper]] - V[coo.col[upper]], axis=1)
+    if len(edge_len) == 0 or edge_len.mean() == 0:
+        return xc
+    diag = np.linalg.norm(V.max(axis=0) - V.min(axis=0))
+
+    cols = [xc]
+    for frac in NEIGHBOR_SCALES:
+        radius = max(1.0, frac * diag / edge_len.mean())  # in edges
+        steps = int(
+            min(400, max(1, round(radius**2)))
+        )  # averaging steps spread ~ sqrt(steps) edges
+        smooth = xc.copy()
+        for _ in range(steps):
+            smooth = (smooth + A @ smooth) / (1.0 + deg)[:, None]
+        cols.append(xc - smooth)
+
+    diff = np.abs(xc[coo.row] - xc[coo.col])
+    change = (
+        np.column_stack(
+            [
+                np.bincount(coo.row, weights=diff[:, j], minlength=n)
+                for j in range(xc.shape[1])
+            ]
+        )
+        / np.maximum(deg, 1.0)[:, None]
+    )
+    cols.append(change)
+    return np.hstack(cols).astype(np.float32)
