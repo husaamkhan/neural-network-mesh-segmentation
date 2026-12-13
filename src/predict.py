@@ -1,0 +1,200 @@
+"""
+Run the trained boundary model on a mesh.
+
+Usage (from the project root):
+    python src/predict.py 47                    # a benchmark mesh by number
+    python src/predict.py path/to/mesh.off      # any .off mesh
+    python src/predict.py 47 --segment          # also build a rough segmentation
+
+Outputs go to predictions/<name>/ :
+    <name>_prob.npy        boundary probability per vertex
+    <name>_prob.ply        mesh colored by probability (blue = low, red = high)
+    <name>_boundary.ply    mesh with predicted boundary vertices in red
+    <name>_segments.npy    segment label per vertex        (with --segment)
+    <name>_segments.ply    mesh colored by segment         (with --segment)
+Open the .ply files in MeshLab, Blender, or any viewer that shows vertex colors.
+"""
+import argparse
+from pathlib import Path
+
+import numpy as np
+import torch
+from scipy.sparse.csgraph import connected_components
+
+import feature_processing as fp
+from train import (
+    MESH_DIR,
+    MODEL_PATH,
+    ROOT,
+    dilate,
+    make_model,
+    sigmoid,
+    vertex_adjacency,
+)
+
+
+# ---------------------------------------------------------------- model
+def resolve_mesh(arg):
+    """A mesh number means dataset/meshes/<number>.off, anything else is a path."""
+    if arg.isdigit():
+        return MESH_DIR / f"{arg}.off"
+    return Path(arg)
+
+
+def load_model(path):
+    # weights_only=False because the checkpoint also holds numpy arrays (mean, std)
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    model = make_model(ckpt["hidden"])
+    model.load_state_dict(ckpt["state"])
+    model.eval()
+    return model, ckpt
+
+
+def predict_mesh(model, ckpt, mesh_path):
+    """Return (V, F, logits) for one mesh. Vertices with non-finite features get -inf."""
+    V, F, curv, thick = fp.load_mesh_data(str(mesh_path))
+    x = np.column_stack([curv, thick]).astype(np.float32)
+    ok = np.isfinite(x).all(axis=1)
+    x = ((x - ckpt["mean"]) / ckpt["std"]).astype(np.float32)
+    logits = np.full(len(x), -np.inf, dtype=np.float32)
+    with torch.no_grad():
+        logits[ok] = model(torch.from_numpy(x[ok])).squeeze(1).numpy()
+    if (~ok).any():
+        print(f"warning: {int((~ok).sum())} vertices had non-finite features (set to probability 0)")
+    return V, F, logits
+
+
+def choose_threshold(logits, ckpt, args):
+    """Return the threshold as a logit. Priority: --top-fraction, --threshold, saved, 0.5."""
+    if args.top_fraction is not None:
+        return float(np.quantile(logits[np.isfinite(logits)], 1 - args.top_fraction))
+    if args.threshold is not None:
+        p = args.threshold
+        return float(np.log(p / (1 - p)))
+    if ckpt.get("threshold") is not None:
+        return float(ckpt["threshold"])
+    print("warning: no saved threshold in the model file (retrain to get one). "
+          "Using probability 0.5, which is probably too low a bar. "
+          "Try --top-fraction 0.03 or --threshold.")
+    return 0.0
+
+
+# ---------------------------------------------------------------- segmentation
+def segment_from_boundary(boundary, A, close_rings, min_fraction):
+    """
+    Rough segmentation from a boolean boundary mask.
+      1. Grow the boundary by `close_rings` edges to close small gaps.
+      2. Remove it and find the connected pieces of what is left.
+      3. Pieces smaller than `min_fraction` of all vertices are treated as noise.
+      4. Boundary and noise vertices join the nearest remaining piece.
+    Works well only if the predicted boundary forms closed loops.
+    """
+    n = len(boundary)
+    band = dilate(boundary, A, close_rings) if close_rings > 0 else boundary.copy()
+    keep = ~band
+    if not keep.any():
+        return np.zeros(n, dtype=np.int64)
+
+    n_comp, comp = connected_components(A[keep][:, keep], directed=False)
+    sizes = np.bincount(comp, minlength=n_comp)
+    small = sizes < max(1, int(min_fraction * n))
+
+    labels = np.full(n, -1, dtype=np.int64)
+    labels[keep] = comp
+    noise = np.zeros(n, dtype=bool)
+    noise[keep] = small[comp]
+    labels[noise] = -1
+    if (labels < 0).all():
+        return np.zeros(n, dtype=np.int64)
+
+    # Spread labels outward one ring at a time until every vertex has one
+    coo = A.tocoo()
+    r, c = coo.row, coo.col
+    while (labels < 0).any():
+        sel = (labels[r] < 0) & (labels[c] >= 0)
+        if not sel.any():
+            break
+        labels[r[sel]] = labels[c[sel]]
+    labels[labels < 0] = 0  # vertices not connected to any piece
+    _, labels = np.unique(labels, return_inverse=True)
+    return labels
+
+
+# ---------------------------------------------------------------- output
+def heat_colors(prob):
+    """Blue (low) to red (high), scaled by the 99.5th percentile of the probabilities."""
+    top = np.percentile(prob, 99.5)
+    t = np.clip(prob / top, 0, 1) if top > 0 else np.zeros_like(prob)
+    return np.column_stack([255 * t, np.zeros_like(t), 255 * (1 - t)]).astype(np.uint8)
+
+
+def write_ply(path, V, F, colors):
+    with open(path, "w") as f:
+        f.write("ply\nformat ascii 1.0\n")
+        f.write(f"element vertex {len(V)}\n")
+        f.write("property float x\nproperty float y\nproperty float z\n")
+        f.write("property uchar red\nproperty uchar green\nproperty uchar blue\n")
+        f.write(f"element face {len(F)}\nproperty list uchar int vertex_indices\n")
+        f.write("end_header\n")
+        np.savetxt(f, np.column_stack([V, colors]), fmt="%.6f %.6f %.6f %d %d %d")
+        np.savetxt(f, np.column_stack([np.full(len(F), 3), F]), fmt="%d %d %d %d")
+
+
+# ---------------------------------------------------------------- main
+def main():
+    ap = argparse.ArgumentParser(description="Predict mesh boundaries with the trained model.")
+    ap.add_argument("mesh", help="benchmark mesh number (e.g. 47) or path to an .off file")
+    ap.add_argument("--model", type=Path, default=MODEL_PATH)
+    ap.add_argument("--threshold", type=float, default=None,
+                    help="boundary probability cutoff (0 to 1), overrides the saved one")
+    ap.add_argument("--top-fraction", type=float, default=None,
+                    help="flag this share of vertices as boundary instead (e.g. 0.03)")
+    ap.add_argument("--segment", action="store_true",
+                    help="also build a rough segmentation from the predicted boundary")
+    ap.add_argument("--close-rings", type=int, default=1,
+                    help="grow the boundary by this many rings before segmenting")
+    ap.add_argument("--min-segment", type=float, default=0.01,
+                    help="segments smaller than this share of vertices are merged away")
+    ap.add_argument("--out-dir", type=Path, default=ROOT / "predictions")
+    args = ap.parse_args()
+
+    mesh_path = resolve_mesh(args.mesh)
+    if not mesh_path.exists():
+        raise SystemExit(f"mesh not found: {mesh_path}")
+    if not args.model.exists():
+        raise SystemExit(f"model not found: {args.model} (run train.py first)")
+
+    model, ckpt = load_model(args.model)
+    print(f"computing features for {mesh_path.name} (thickness can take a while)...")
+    V, F, logits = predict_mesh(model, ckpt, mesh_path)
+
+    prob = sigmoid(logits).astype(np.float32)
+    thr = choose_threshold(logits, ckpt, args)
+    boundary = logits >= thr
+    print(f"{len(V)} vertices, threshold probability {sigmoid(thr):.3f}, "
+          f"{boundary.sum()} flagged as boundary ({100 * boundary.mean():.1f}%)")
+
+    name = mesh_path.stem
+    out = args.out_dir / name
+    out.mkdir(parents=True, exist_ok=True)
+
+    np.save(out / f"{name}_prob.npy", prob)
+    write_ply(out / f"{name}_prob.ply", V, F, heat_colors(prob))
+    colors = np.full((len(V), 3), 200, dtype=np.uint8)
+    colors[boundary] = (220, 30, 30)
+    write_ply(out / f"{name}_boundary.ply", V, F, colors)
+    print(f"saved probabilities and boundary meshes to {out}")
+
+    if args.segment:
+        A = vertex_adjacency(F, len(V))
+        labels = segment_from_boundary(boundary, A, args.close_rings, args.min_segment)
+        k = int(labels.max()) + 1
+        rng = np.random.default_rng(0)
+        palette = rng.integers(60, 256, size=(k, 3)).astype(np.uint8)
+        np.save(out / f"{name}_segments.npy", labels)
+        write_ply(out / f"{name}_segments.ply", V, F, palette[labels])
+        print(f"segmentation: {k} segments, saved to {out}")
+
+
+if __name__ == "__main__":
+    main()
