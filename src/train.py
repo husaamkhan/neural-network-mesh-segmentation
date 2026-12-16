@@ -2,7 +2,7 @@
 Train, validate and test a per-vertex mesh boundary classifier
 on the Princeton Segmentation Benchmark.
 
-Input:  per-vertex features: mean curvature and local thickness, plus how each differs
+Input:  per-vertex features: max and min principal curvature and local thickness, plus how each differs
         from the surrounding vertices at two scales (see build_features)
 Target: fraction of human segmentations that put a boundary at the vertex (0 to 1),
         optionally blurred over neighboring vertices (--blur-rings)
@@ -11,7 +11,6 @@ Model:  inputs -> hidden (ReLU) -> 1, trained with Adam and BCEWithLogitsLoss
 Evaluation reports strict per-vertex metrics and tolerant metrics, where a
 prediction within --tol-rings edges of a true boundary counts as a match.
 """
-
 import argparse
 import os
 import random
@@ -25,7 +24,8 @@ from scipy.stats import rankdata
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
-from feature_processing import build_features, feature_names, vertex_adjacency
+from feature_processing import (base_values, build_features, feature_names,
+                                principal_curvatures_scaled, vertex_adjacency)
 
 ROOT = Path(__file__).resolve().parent.parent
 MESH_DIR = ROOT / "dataset" / "meshes"
@@ -130,24 +130,60 @@ def _cache_one(mesh_id):
     return mesh_id, load_mesh(mesh_id) is not None
 
 
+def load_curvatures(mesh_id, V, F):
+    """Return (n, 2) array [max, min principal curvature], computing and caching on first use."""
+    path = CACHE_DIR / f"{mesh_id}.pc.npy"
+    if path.exists():
+        pc = np.load(path)
+        if len(pc) == len(V):
+            return pc
+    pc = np.column_stack(principal_curvatures_scaled(V, F)).astype(np.float32)
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = CACHE_DIR / f"{mesh_id}.pc.tmp.npy"
+    np.save(tmp, pc)
+    os.replace(tmp, path)
+    return pc
+
+
+def _curvature_one(mesh_id):
+    """Worker: compute and cache principal curvatures for one mesh."""
+    V, F = read_mesh(mesh_id)
+    load_curvatures(mesh_id, V, F)
+    return mesh_id
+
+
+def _run_pool(func, todo, workers, label):
+    done = 0
+    with ProcessPoolExecutor(max_workers=workers) as ex:
+        futures = [ex.submit(func, i) for i in todo]
+        for fut in as_completed(futures):
+            out = fut.result()
+            mesh_id, ok = out if isinstance(out, tuple) else (out, True)
+            done += 1
+            print(f"  [{done}/{len(todo)}] mesh {mesh_id} {label if ok else 'skipped'}")
+
+
 def build_cache(ids, workers):
-    """Compute and cache features for all meshes not cached yet, in parallel."""
-    todo = [i for i in ids if not (CACHE_DIR / f"{i}.npz").exists()]
-    if not todo:
-        print("all features already cached")
-        return
-    print(f"computing features for {len(todo)} meshes with {workers} workers...")
+    """Compute and cache thickness features and principal curvatures, in parallel."""
     # Stop each worker's math libraries from also spawning threads (avoids oversubscription)
     for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
         os.environ.setdefault(var, "1")
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    done = 0
-    with ProcessPoolExecutor(max_workers=workers) as ex:
-        futures = [ex.submit(_cache_one, i) for i in todo]
-        for fut in as_completed(futures):
-            mesh_id, ok = fut.result()
-            done += 1
-            print(f"  [{done}/{len(todo)}] mesh {mesh_id} {'ok' if ok else 'skipped'}")
+
+    todo = [i for i in ids if not (CACHE_DIR / f"{i}.npz").exists()]
+    if todo:
+        print(f"computing thickness for {len(todo)} meshes with {workers} workers...")
+        _run_pool(_cache_one, todo, workers, "ok")
+    else:
+        print("all thickness features already cached")
+
+    todo = [i for i in ids if (CACHE_DIR / f"{i}.npz").exists()
+            and not (CACHE_DIR / f"{i}.pc.npy").exists()]
+    if todo:
+        print(f"computing principal curvatures for {len(todo)} meshes with {workers} workers...")
+        _run_pool(_curvature_one, todo, workers, "ok")
+    else:
+        print("all principal curvatures already cached")
 
 
 def split_ids(ids, seed, train_frac=0.7, val_frac=0.15):
@@ -162,8 +198,8 @@ def split_ids(ids, seed, train_frac=0.7, val_frac=0.15):
         n_tr = round(len(group) * train_frac)
         n_va = round(len(group) * val_frac)
         train += group[:n_tr]
-        val += group[n_tr : n_tr + n_va]
-        test += group[n_tr + n_va :]
+        val += group[n_tr:n_tr + n_va]
+        test += group[n_tr + n_va:]
     return train, val, test
 
 
@@ -188,6 +224,8 @@ def stack(ids, name, blur_rings, keep_graph, use_neighbors):
             continue
         A = vertex_adjacency(faces, n)
         yt = blur_target(y, A, blur_rings) if blur_rings > 0 else y
+        pc = load_curvatures(i, V, faces)
+        x = base_values(x[:, 1], pc[:, 0], pc[:, 1])  # cached column 1 is thickness
         ok = np.isfinite(x).all(axis=1)  # drop vertices with NaN/inf features
         dropped += int((~ok).sum())
         x = build_features(V, A, x, use_neighbors)
@@ -204,10 +242,8 @@ def stack(ids, name, blur_rings, keep_graph, use_neighbors):
         "cat": np.concatenate(cats),
         "A": sparse.block_diag(graphs, format="csr") if keep_graph else None,
     }
-    print(
-        f"  {name}: {len(xs)} meshes, {len(data['y'])} vertices, "
-        f"{dropped} dropped (non-finite features)"
-    )
+    print(f"  {name}: {len(xs)} meshes, {len(data['y'])} vertices, "
+          f"{dropped} dropped (non-finite features)")
     return data
 
 
@@ -260,15 +296,9 @@ def curve_metrics(scores, true, quick=False):
     recall = tp / n_pos
     f1 = 2 * precision * recall / (precision + recall + 1e-12)
     b = int(f1.argmax())
-    auc = (rankdata(scores)[true].sum() - n_pos * (n_pos + 1) / 2) / (
-        n_pos * (n - n_pos)
-    )
-    return {
-        "ap": ap,
-        "auc": float(auc),
-        "best_f1": float(f1[b]),
-        "best_thr": float(scores[order[b]]),
-    }
+    auc = (rankdata(scores)[true].sum() - n_pos * (n_pos + 1) / 2) / (n_pos * (n - n_pos))
+    return {"ap": ap, "auc": float(auc), "best_f1": float(f1[b]),
+            "best_thr": float(scores[order[b]])}
 
 
 def sigmoid(z):
@@ -285,10 +315,8 @@ def make_model(hidden, n_inputs):
 @torch.no_grad()
 def predict_logits(model, x, device, batch=65536):
     model.eval()
-    out = [
-        model(torch.from_numpy(x[i : i + batch]).to(device)).squeeze(1).cpu()
-        for i in range(0, len(x), batch)
-    ]
+    out = [model(torch.from_numpy(x[i:i + batch]).to(device)).squeeze(1).cpu()
+           for i in range(0, len(x), batch)]
     return torch.cat(out).numpy()
 
 
@@ -306,11 +334,8 @@ def fit(model, data, loss_fn, device, args, verbose=True):
     x_tr, yt_tr, x_va, yt_va, y_va = data
     true_va = y_va >= 0.5
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
-    loader = DataLoader(
-        TensorDataset(torch.from_numpy(x_tr), torch.from_numpy(yt_tr)),
-        batch_size=args.batch_size,
-        shuffle=True,
-    )
+    loader = DataLoader(TensorDataset(torch.from_numpy(x_tr), torch.from_numpy(yt_tr)),
+                        batch_size=args.batch_size, shuffle=True)
 
     best_loss, best_state, bad_epochs = float("inf"), None, 0
     for epoch in range(1, args.epochs + 1):
@@ -329,10 +354,8 @@ def fit(model, data, loss_fn, device, args, verbose=True):
         if verbose:
             p, r, f = prf(logits >= 0, true_va)  # logit >= 0 is probability >= 0.5
             ap = curve_metrics(logits, true_va, quick=True)["ap"]
-            print(
-                f"epoch {epoch:3d}  train {train_loss:.4f}  val {val_loss:.4f}  "
-                f"strict P {p:.3f} R {r:.3f} F1 {f:.3f}  AP {ap:.4f}"
-            )
+            print(f"epoch {epoch:3d}  train {train_loss:.4f}  val {val_loss:.4f}  "
+                  f"strict P {p:.3f} R {r:.3f} F1 {f:.3f}  AP {ap:.4f}")
 
         if val_loss < best_loss:
             best_loss, bad_epochs = val_loss, 0
@@ -352,10 +375,8 @@ def fit(model, data, loss_fn, device, args, verbose=True):
 def base_rate_report(splits, blurred=None):
     print("\n=== BASE RATES (share of vertices that are boundaries) ===")
     for name, y in splits.items():
-        print(
-            f"  {name:5s} vertices {len(y):9d}  mean target {y.mean():.4f}  "
-            f"target > 0: {(y > 0).mean():.4f}  target >= 0.5: {(y >= 0.5).mean():.4f}"
-        )
+        print(f"  {name:5s} vertices {len(y):9d}  mean target {y.mean():.4f}  "
+              f"target > 0: {(y > 0).mean():.4f}  target >= 0.5: {(y >= 0.5).mean():.4f}")
     print("  'true boundary' in all metrics below means raw target >= 0.5")
     if blurred is not None:
         print(f"  training target after blurring: mean {blurred.mean():.4f}")
@@ -370,18 +391,12 @@ def feature_report(x, y, names):
         print(f"  {name}:")
         for label, mask in (("boundary", true), ("non-boundary", ~true)):
             vals = np.percentile(x[mask, j], qs)
-            print(
-                f"    {label:13s}"
-                + "  ".join(f"p{q}={v:9.3f}" for q, v in zip(qs, vals))
-            )
-    print(
-        "  If the boundary and non-boundary rows are nearly the same, that feature "
-        "alone cannot separate them."
-    )
+            print(f"    {label:13s}" + "  ".join(f"p{q}={v:9.3f}" for q, v in zip(qs, vals)))
+    print("  If the boundary and non-boundary rows are nearly the same, that feature "
+          "alone cannot separate them.")
 
     try:
         import matplotlib
-
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
     except ImportError:
@@ -389,18 +404,14 @@ def feature_report(x, y, names):
         return
     ncols = min(4, len(names))
     nrows = -(-len(names) // ncols)
-    fig, axes = plt.subplots(
-        nrows, ncols, figsize=(4 * ncols, 3.5 * nrows), squeeze=False
-    )
+    fig, axes = plt.subplots(nrows, ncols, figsize=(4 * ncols, 3.5 * nrows), squeeze=False)
     axes = axes.ravel()
-    for ax in axes[len(names) :]:
+    for ax in axes[len(names):]:
         ax.axis("off")
-    for j, ax in enumerate(axes[: len(names)]):
+    for j, ax in enumerate(axes[:len(names)]):
         lo, hi = np.percentile(x[:, j], [1, 99])
         bins = np.linspace(lo, hi, 80)
-        ax.hist(
-            x[~true, j], bins=bins, density=True, histtype="step", label="non-boundary"
-        )
+        ax.hist(x[~true, j], bins=bins, density=True, histtype="step", label="non-boundary")
         ax.hist(x[true, j], bins=bins, density=True, histtype="step", label="boundary")
         ax.set_xlabel(names[j], fontsize=7)
         ax.legend(fontsize=7)
@@ -424,9 +435,7 @@ def single_feature_report(x, y, name, names):
         )
         m, sign = best
         direction = "high" if sign > 0 else "low"
-        print(
-            f"  {fname:52s} ({direction} = boundary)  AP {m['ap']:.4f}  AUC {m['auc']:.3f}"
-        )
+        print(f"  {fname:52s} ({direction} = boundary)  AP {m['ap']:.4f}  AUC {m['auc']:.3f}")
 
 
 def split_report(name, logits, y):
@@ -435,11 +444,9 @@ def split_report(name, logits, y):
     base = true.mean()
     m = curve_metrics(logits, true)
     p, r, f = prf(logits >= 0, true)
-    print(
-        f"  {name:5s} base {base:.4f} | at 0.5: P {p:.3f} R {r:.3f} F1 {f:.3f} | "
-        f"AP {m['ap']:.4f} ({m['ap'] / base:.1f}x base) AUC {m['auc']:.3f} | "
-        f"best F1 {m['best_f1']:.3f}"
-    )
+    print(f"  {name:5s} base {base:.4f} | at 0.5: P {p:.3f} R {r:.3f} F1 {f:.3f} | "
+          f"AP {m['ap']:.4f} ({m['ap'] / base:.1f}x base) AUC {m['auc']:.3f} | "
+          f"best F1 {m['best_f1']:.3f}")
     return m
 
 
@@ -468,30 +475,22 @@ def tolerant_section(title, val_logits, test_logits, va, te, rings, show_table):
         print("  validation sweep (top share of vertices flagged as boundary):")
         print("    flagged   prob thr   tol P   tol R   tol F1")
         for frac, thr, p, r, f in rows:
-            print(
-                f"    {frac:7.3f}   {sigmoid(thr):8.3f}  {p:6.3f}  {r:6.3f}  {f:7.3f}"
-            )
+            print(f"    {frac:7.3f}   {sigmoid(thr):8.3f}  {p:6.3f}  {r:6.3f}  {f:7.3f}")
     frac, thr, _, _, val_f = max(rows, key=lambda r: r[4])
-    print(
-        f"  chosen on validation: flag top {frac:.3f}, probability threshold "
-        f"{sigmoid(thr):.3f}, tolerant F1 {val_f:.3f}"
-    )
+    print(f"  chosen on validation: flag top {frac:.3f}, probability threshold "
+          f"{sigmoid(thr):.3f}, tolerant F1 {val_f:.3f}")
 
     true = te["y"] >= 0.5
     pred = test_logits >= thr
     sp, sr, sf = prf(pred, true)
     tp, tr, tf = tolerant_prf(pred, true, te["A"], rings)
     print(f"  test, strict:   P {sp:.3f}  R {sr:.3f}  F1 {sf:.3f}")
-    print(
-        f"  test, tolerant: P {tp:.3f}  R {tr:.3f}  F1 {tf:.3f}   "
-        f"(flagged {pred.mean():.4f} of vertices)"
-    )
+    print(f"  test, tolerant: P {tp:.3f}  R {tr:.3f}  F1 {tf:.3f}   "
+          f"(flagged {pred.mean():.4f} of vertices)")
     va_ap, va_base = tolerant_ap(val_logits, va["y"], va["A"], rings)
     te_ap, te_base = tolerant_ap(test_logits, te["y"], te["A"], rings)
-    print(
-        f"  tolerant AP (positives = vertices near a true boundary): "
-        f"val {va_ap:.4f} (base {va_base:.4f}), test {te_ap:.4f} (base {te_base:.4f})"
-    )
+    print(f"  tolerant AP (positives = vertices near a true boundary): "
+          f"val {va_ap:.4f} (base {va_base:.4f}), test {te_ap:.4f} (base {te_base:.4f})")
     return thr
 
 
@@ -504,34 +503,16 @@ def main():
     ap.add_argument("--batch-size", type=int, default=4096)
     ap.add_argument("--patience", type=int, default=10)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument(
-        "--blur-rings",
-        type=int,
-        default=2,
-        help="blur training targets over this many rings (0 = no blur)",
-    )
-    ap.add_argument(
-        "--tol-rings",
-        type=int,
-        default=2,
-        help="tolerance in edges for tolerant precision/recall",
-    )
-    ap.add_argument(
-        "--workers",
-        type=int,
-        default=max(1, min(8, (os.cpu_count() or 2) // 2)),
-        help="processes for the first-run feature computation",
-    )
-    ap.add_argument(
-        "--base-features-only",
-        action="store_true",
-        help="use only curvature and thickness (no neighbor-based features)",
-    )
-    ap.add_argument(
-        "--no-baseline",
-        action="store_true",
-        help="skip training the logistic regression baseline",
-    )
+    ap.add_argument("--blur-rings", type=int, default=2,
+                    help="blur training targets over this many rings (0 = no blur)")
+    ap.add_argument("--tol-rings", type=int, default=2,
+                    help="tolerance in edges for tolerant precision/recall")
+    ap.add_argument("--workers", type=int, default=max(1, min(8, (os.cpu_count() or 2) // 2)),
+                    help="processes for the first-run feature computation")
+    ap.add_argument("--base-features-only", action="store_true",
+                    help="use only curvature and thickness (no neighbor-based features)")
+    ap.add_argument("--no-baseline", action="store_true",
+                    help="skip training the logistic regression baseline")
     args = ap.parse_args()
 
     random.seed(args.seed)
@@ -553,10 +534,8 @@ def main():
     va = stack(val_ids, "val", args.blur_rings, True, use_neighbors)
     te = stack(test_ids, "test", args.blur_rings, True, use_neighbors)
 
-    base_rate_report(
-        {"train": tr["y"], "val": va["y"], "test": te["y"]},
-        blurred=tr["yt"] if args.blur_rings > 0 else None,
-    )
+    base_rate_report({"train": tr["y"], "val": va["y"], "test": te["y"]},
+                     blurred=tr["yt"] if args.blur_rings > 0 else None)
     feature_report(tr["x"], tr["y"], names)
 
     # Standardize with training stats only
@@ -570,24 +549,16 @@ def main():
     pos = float(tr["yt"].mean())
     pos_weight = torch.tensor([(1 - pos) / pos], device=device)
     loss_fn = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
-    print(
-        f"\npos_weight: {pos_weight.item():.1f}  blur rings: {args.blur_rings}  "
-        f"tolerance rings: {args.tol_rings}"
-    )
+    print(f"\npos_weight: {pos_weight.item():.1f}  blur rings: {args.blur_rings}  "
+          f"tolerance rings: {args.tol_rings}")
 
     # ---- main model
     print(f"\n=== TRAINING {args.hidden}-hidden network ===")
     data = (tr["x"], tr["yt"], va["x"], va["yt"], va["y"])
     model = make_model(args.hidden, n_inputs).to(device)
     best_state = fit(model, data, loss_fn, device, args)
-    ckpt = {
-        "state": best_state,
-        "hidden": args.hidden,
-        "mean": mean,
-        "std": std,
-        "n_inputs": n_inputs,
-        "use_neighbors": use_neighbors,
-    }
+    ckpt = {"state": best_state, "hidden": args.hidden, "mean": mean, "std": std,
+            "n_inputs": n_inputs, "use_neighbors": use_neighbors}
     MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
     torch.save(ckpt, MODEL_PATH)
 
@@ -605,15 +576,8 @@ def main():
     print("  train much better than val means overfitting to specific meshes.")
 
     # ---- tolerant results
-    thr = tolerant_section(
-        "TOLERANT RESULTS",
-        val_logits,
-        test_logits,
-        va,
-        te,
-        args.tol_rings,
-        show_table=True,
-    )
+    thr = tolerant_section("TOLERANT RESULTS", val_logits, test_logits, va, te,
+                           args.tol_rings, show_table=True)
     # Save the chosen threshold (as a logit) with the model so predict.py can use it
     torch.save({**ckpt, "threshold": thr}, MODEL_PATH)
 
@@ -627,19 +591,10 @@ def main():
         bt = predict_logits(base_model, te["x"], device)
         split_report("val", bv, va["y"])
         split_report("test", bt, te["y"])
-        tolerant_section(
-            "BASELINE TOLERANT RESULTS",
-            bv,
-            bt,
-            va,
-            te,
-            args.tol_rings,
-            show_table=False,
-        )
-        print(
-            "  If this matches the network, the hidden layer is not what limits "
-            "performance."
-        )
+        tolerant_section("BASELINE TOLERANT RESULTS", bv, bt, va, te,
+                         args.tol_rings, show_table=False)
+        print("  If this matches the network, the hidden layer is not what limits "
+              "performance.")
 
     # ---- per category (test, main model, validation-chosen threshold)
     print("\n=== PER CATEGORY (test, tolerant, validation-chosen threshold) ===")
@@ -650,10 +605,8 @@ def main():
         A_c = te["A"][m][:, m]
         p, r, f = tolerant_prf(pred, true, A_c, args.tol_rings)
         ap_c, _ = tolerant_ap(test_logits[m], te["y"][m], A_c, args.tol_rings)
-        print(
-            f"  meshes {c * 20 + 1:3d}-{c * 20 + 20:3d}  base {true.mean():.4f}  "
-            f"tol P {p:.3f}  tol R {r:.3f}  tol F1 {f:.3f}  tol AP {ap_c:.4f}"
-        )
+        print(f"  meshes {c * 20 + 1:3d}-{c * 20 + 20:3d}  base {true.mean():.4f}  "
+              f"tol P {p:.3f}  tol R {r:.3f}  tol F1 {f:.3f}  tol AP {ap_c:.4f}")
 
 
 if __name__ == "__main__":

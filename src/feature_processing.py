@@ -5,7 +5,7 @@ from scipy import ndimage, sparse
 # Neighborhood sizes for the "difference from surroundings" features,
 # as a fraction of the mesh diagonal (so they mean the same on dense and coarse meshes)
 NEIGHBOR_SCALES = (0.02, 0.06)
-BASE_FEATURES = ["mean curvature", "local thickness"]
+BASE_FEATURES = ["max principal curvature", "min principal curvature", "local thickness"]
 
 
 def voxelize(V, F, h, chunk=2_000_000):
@@ -132,6 +132,25 @@ def compute_mean_curvature(V, F, radius=5):
     return (K1 + K2) / 2
 
 
+def compute_principal_curvatures(V, F, radius=5):
+    """Larger and smaller principal curvature at each vertex (max first, min second)."""
+    _, _, K1, K2, _ = igl.principal_curvature(V, F, radius)
+    return np.maximum(K1, K2), np.minimum(K1, K2)
+
+
+def principal_curvatures_scaled(V, F, radius=5):
+    """Principal curvatures multiplied by the mesh size, so they do not depend on scale."""
+    diag = np.linalg.norm(V.max(axis=0) - V.min(axis=0))
+    k_max, k_min = compute_principal_curvatures(V, F, radius)
+    return k_max * diag, k_min * diag
+
+
+def base_values(thickness, k_max, k_min):
+    """The per-vertex values the model starts from, as an (n, 3) array. Column order
+    matches BASE_FEATURES."""
+    return np.column_stack([k_max, k_min, thickness]).astype(np.float32)
+
+
 def load_mesh_data(filepath):
     # Load the triangle mesh
     vertices, faces = igl.read_triangle_mesh(filepath)
@@ -152,9 +171,7 @@ def vertex_adjacency(faces, n):
     f = faces
     i = np.concatenate([f[:, 0], f[:, 1], f[:, 2], f[:, 1], f[:, 2], f[:, 0]])
     j = np.concatenate([f[:, 1], f[:, 2], f[:, 0], f[:, 0], f[:, 1], f[:, 2]])
-    A = sparse.coo_matrix(
-        (np.ones(len(i), dtype=np.float32), (i, j)), shape=(n, n)
-    ).tocsr()
+    A = sparse.coo_matrix((np.ones(len(i), dtype=np.float32), (i, j)), shape=(n, n)).tocsr()
     A.data = np.ones_like(A.data)  # an edge shared by two faces was counted twice
     return A
 
@@ -171,12 +188,12 @@ def feature_names(use_neighbors):
 
 def build_features(V, A, x, use_neighbors=True):
     """
-    Turn the two per-vertex values into features that describe how each vertex
+    Turn the per-vertex values into features that describe how each vertex
     differs from its surroundings.
       V: (n, 3) vertex positions     A: vertex adjacency from vertex_adjacency()
-      x: (n, 2) array of [mean curvature, local thickness]
+      x: (n, 3) array from base_values(): [max curvature, min curvature, thickness]
     Returns (n, k) float32 array with columns, in order:
-      - the two values themselves
+      - the base values themselves
       - for each scale in NEIGHBOR_SCALES: value minus the average over that neighborhood
       - average absolute difference between the value and its direct neighbors
     Vertices with non-finite values are filled with the median here so they do not
@@ -201,23 +218,15 @@ def build_features(V, A, x, use_neighbors=True):
     cols = [xc]
     for frac in NEIGHBOR_SCALES:
         radius = max(1.0, frac * diag / edge_len.mean())  # in edges
-        steps = int(
-            min(400, max(1, round(radius**2)))
-        )  # averaging steps spread ~ sqrt(steps) edges
+        steps = int(min(400, max(1, round(radius ** 2))))  # averaging steps spread ~ sqrt(steps) edges
         smooth = xc.copy()
         for _ in range(steps):
             smooth = (smooth + A @ smooth) / (1.0 + deg)[:, None]
         cols.append(xc - smooth)
 
     diff = np.abs(xc[coo.row] - xc[coo.col])
-    change = (
-        np.column_stack(
-            [
-                np.bincount(coo.row, weights=diff[:, j], minlength=n)
-                for j in range(xc.shape[1])
-            ]
-        )
-        / np.maximum(deg, 1.0)[:, None]
-    )
+    change = np.column_stack(
+        [np.bincount(coo.row, weights=diff[:, j], minlength=n) for j in range(xc.shape[1])]
+    ) / np.maximum(deg, 1.0)[:, None]
     cols.append(change)
     return np.hstack(cols).astype(np.float32)

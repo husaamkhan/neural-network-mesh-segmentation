@@ -14,7 +14,6 @@ Outputs go to predictions/<name>/ :
     <name>_segments.ply    mesh colored by segment         (with --segment)
 Open the .ply files in MeshLab, Blender, or any viewer that shows vertex colors.
 """
-
 import argparse
 from pathlib import Path
 
@@ -46,19 +45,21 @@ def load_model(path):
 
 def predict_mesh(model, ckpt, mesh_path):
     """Return (V, F, A, logits) for one mesh. Vertices with non-finite features get -inf."""
-    V, F, curv, thick = fp.load_mesh_data(str(mesh_path))
-    raw = np.column_stack([curv, thick]).astype(np.float32)
+    V, F, _, thick = fp.load_mesh_data(str(mesh_path))
+    k_max, k_min = fp.principal_curvatures_scaled(V, F)
+    raw = fp.base_values(thick, k_max, k_min)
     ok = np.isfinite(raw).all(axis=1)
     A = vertex_adjacency(F, len(V))
     x = build_features(V, A, raw, ckpt.get("use_neighbors", False))
+    if x.shape[1] != ckpt["n_inputs"]:
+        raise SystemExit(f"model expects {ckpt['n_inputs']} features but this code builds "
+                         f"{x.shape[1]}: retrain with train.py")
     x = ((x - ckpt["mean"]) / ckpt["std"]).astype(np.float32)
     logits = np.full(len(x), -np.inf, dtype=np.float32)
     with torch.no_grad():
         logits[ok] = model(torch.from_numpy(x[ok])).squeeze(1).numpy()
     if (~ok).any():
-        print(
-            f"warning: {int((~ok).sum())} vertices had non-finite features (set to probability 0)"
-        )
+        print(f"warning: {int((~ok).sum())} vertices had non-finite features (set to probability 0)")
     return V, F, A, logits
 
 
@@ -71,11 +72,9 @@ def choose_threshold(logits, ckpt, args):
         return float(np.log(p / (1 - p)))
     if ckpt.get("threshold") is not None:
         return float(ckpt["threshold"])
-    print(
-        "warning: no saved threshold in the model file (retrain to get one). "
-        "Using probability 0.5, which is probably too low a bar. "
-        "Try --top-fraction 0.03 or --threshold."
-    )
+    print("warning: no saved threshold in the model file (retrain to get one). "
+          "Using probability 0.5, which is probably too low a bar. "
+          "Try --top-fraction 0.03 or --threshold.")
     return 0.0
 
 
@@ -142,42 +141,19 @@ def write_ply(path, V, F, colors):
 
 # ---------------------------------------------------------------- main
 def main():
-    ap = argparse.ArgumentParser(
-        description="Predict mesh boundaries with the trained model."
-    )
-    ap.add_argument(
-        "mesh", help="benchmark mesh number (e.g. 47) or path to an .off file"
-    )
+    ap = argparse.ArgumentParser(description="Predict mesh boundaries with the trained model.")
+    ap.add_argument("mesh", help="benchmark mesh number (e.g. 47) or path to an .off file")
     ap.add_argument("--model", type=Path, default=MODEL_PATH)
-    ap.add_argument(
-        "--threshold",
-        type=float,
-        default=None,
-        help="boundary probability cutoff (0 to 1), overrides the saved one",
-    )
-    ap.add_argument(
-        "--top-fraction",
-        type=float,
-        default=None,
-        help="flag this share of vertices as boundary instead (e.g. 0.03)",
-    )
-    ap.add_argument(
-        "--segment",
-        action="store_true",
-        help="also build a rough segmentation from the predicted boundary",
-    )
-    ap.add_argument(
-        "--close-rings",
-        type=int,
-        default=1,
-        help="grow the boundary by this many rings before segmenting",
-    )
-    ap.add_argument(
-        "--min-segment",
-        type=float,
-        default=0.01,
-        help="segments smaller than this share of vertices are merged away",
-    )
+    ap.add_argument("--threshold", type=float, default=None,
+                    help="boundary probability cutoff (0 to 1), overrides the saved one")
+    ap.add_argument("--top-fraction", type=float, default=None,
+                    help="flag this share of vertices as boundary instead (e.g. 0.03)")
+    ap.add_argument("--segment", action="store_true",
+                    help="also build a rough segmentation from the predicted boundary")
+    ap.add_argument("--close-rings", type=int, default=1,
+                    help="grow the boundary by this many rings before segmenting")
+    ap.add_argument("--min-segment", type=float, default=0.01,
+                    help="segments smaller than this share of vertices are merged away")
     ap.add_argument("--out-dir", type=Path, default=ROOT / "predictions")
     args = ap.parse_args()
 
@@ -194,10 +170,8 @@ def main():
     prob = sigmoid(logits).astype(np.float32)
     thr = choose_threshold(logits, ckpt, args)
     boundary = logits >= thr
-    print(
-        f"{len(V)} vertices, threshold probability {sigmoid(thr):.3f}, "
-        f"{boundary.sum()} flagged as boundary ({100 * boundary.mean():.1f}%)"
-    )
+    print(f"{len(V)} vertices, threshold probability {sigmoid(thr):.3f}, "
+          f"{boundary.sum()} flagged as boundary ({100 * boundary.mean():.1f}%)")
 
     name = mesh_path.stem
     out = args.out_dir / name
