@@ -4,7 +4,7 @@ Run the trained boundary model on a mesh.
 Usage (from the project root):
     python src/predict.py 47                    # a benchmark mesh by number
     python src/predict.py path/to/mesh.off      # any .off mesh
-    python src/predict.py 47 --segment          # also build a rough segmentation
+    python src/predict.py 47 --segment          # also build a segmentation 
 
 Outputs go to predictions/<name>/ :
     <name>_prob.npy        boundary probability per vertex
@@ -23,6 +23,7 @@ from scipy.sparse.csgraph import connected_components
 
 import feature_processing as fp
 from feature_processing import build_features, vertex_adjacency
+from segmentation import segment_closed
 from train import MESH_DIR, MODEL_PATH, ROOT, dilate, make_model, sigmoid
 
 
@@ -150,6 +151,11 @@ def main():
                     help="flag this share of vertices as boundary instead (e.g. 0.03)")
     ap.add_argument("--segment", action="store_true",
                     help="also build a rough segmentation from the predicted boundary")
+    ap.add_argument("--segment-method", choices=["closed", "simple"], default="closed",
+                    help="closed: complete gaps in the boundary so every segment is enclosed; "
+                         "simple: remove the boundary and take the connected pieces")
+    ap.add_argument("--max-gap", type=float, default=0.3,
+                    help="closed method: largest boundary gap to close, as a fraction of mesh size")
     ap.add_argument("--close-rings", type=int, default=1,
                     help="grow the boundary by this many rings before segmenting")
     ap.add_argument("--min-segment", type=float, default=0.01,
@@ -185,7 +191,11 @@ def main():
     print(f"saved probabilities and boundary meshes to {out}")
 
     if args.segment:
-        labels = segment_from_boundary(boundary, A, args.close_rings, args.min_segment)
+        if args.segment_method == "closed":
+            labels = segment_closed(V, A, logits, thr, max_gap=args.max_gap,
+                                    min_fraction=args.min_segment)
+        else:
+            labels = segment_from_boundary(boundary, A, args.close_rings, args.min_segment)
         k = int(labels.max()) + 1
         rng = np.random.default_rng(0)
         palette = rng.integers(60, 256, size=(k, 3)).astype(np.uint8)
