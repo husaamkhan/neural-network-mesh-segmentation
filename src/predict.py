@@ -1,17 +1,18 @@
 """
-Run the trained boundary model on a mesh.
+Segment a mesh into parts with the trained boundary model.
 
 Usage (from the project root):
     python src/predict.py 47                    # a benchmark mesh by number
     python src/predict.py path/to/mesh.off      # any .off mesh
-    python src/predict.py 47 --segment          # also build a segmentation 
+    python src/predict.py 47 --boundary         # also save the predicted boundary (debugging)
 
 Outputs go to predictions/<name>/ :
     <name>_prob.npy        boundary probability per vertex
     <name>_prob.ply        mesh colored by probability (blue = low, red = high)
-    <name>_boundary.ply    mesh with predicted boundary vertices in red
-    <name>_segments.npy    segment label per vertex        (with --segment)
-    <name>_segments.ply    mesh colored by segment         (with --segment)
+    <name>_segments.npy    segment label per vertex
+    <name>_segments.ply    mesh colored by segment
+    <name>_boundary.ply    predicted boundary vertices in red, before gaps are closed:
+                           what the segmentation starts from    (with --boundary)
 Open the .ply files in MeshLab, Blender, or any viewer that shows vertex colors.
 """
 import argparse
@@ -149,15 +150,16 @@ def main():
                     help="boundary probability cutoff (0 to 1), overrides the saved one")
     ap.add_argument("--top-fraction", type=float, default=None,
                     help="flag this share of vertices as boundary instead (e.g. 0.03)")
-    ap.add_argument("--segment", action="store_true",
-                    help="also build a rough segmentation from the predicted boundary")
+    ap.add_argument("--boundary", action="store_true",
+                    help="also save the predicted boundary the segmentation starts from, "
+                         "for debugging")
     ap.add_argument("--segment-method", choices=["closed", "simple"], default="closed",
                     help="closed: complete gaps in the boundary so every segment is enclosed; "
                          "simple: remove the boundary and take the connected pieces")
     ap.add_argument("--max-gap", type=float, default=0.3,
                     help="closed method: largest boundary gap to close, as a fraction of mesh size")
     ap.add_argument("--close-rings", type=int, default=1,
-                    help="grow the boundary by this many rings before segmenting")
+                    help="simple method: grow the boundary by this many rings before segmenting")
     ap.add_argument("--min-segment", type=float, default=0.01,
                     help="segments smaller than this share of vertices are merged away")
     ap.add_argument("--out-dir", type=Path, default=ROOT / "predictions")
@@ -185,23 +187,22 @@ def main():
 
     np.save(out / f"{name}_prob.npy", prob)
     write_ply(out / f"{name}_prob.ply", V, F, heat_colors(prob))
-    colors = np.full((len(V), 3), 200, dtype=np.uint8)
-    colors[boundary] = (220, 30, 30)
-    write_ply(out / f"{name}_boundary.ply", V, F, colors)
-    print(f"saved probabilities and boundary meshes to {out}")
+    if args.boundary:
+        colors = np.full((len(V), 3), 200, dtype=np.uint8)
+        colors[boundary] = (220, 30, 30)
+        write_ply(out / f"{name}_boundary.ply", V, F, colors)
 
-    if args.segment:
-        if args.segment_method == "closed":
-            labels = segment_closed(V, A, logits, thr, max_gap=args.max_gap,
-                                    min_fraction=args.min_segment)
-        else:
-            labels = segment_from_boundary(boundary, A, args.close_rings, args.min_segment)
-        k = int(labels.max()) + 1
-        rng = np.random.default_rng(0)
-        palette = rng.integers(60, 256, size=(k, 3)).astype(np.uint8)
-        np.save(out / f"{name}_segments.npy", labels)
-        write_ply(out / f"{name}_segments.ply", V, F, palette[labels])
-        print(f"segmentation: {k} segments, saved to {out}")
+    if args.segment_method == "closed":
+        labels = segment_closed(V, A, logits, thr, max_gap=args.max_gap,
+                                min_fraction=args.min_segment)
+    else:
+        labels = segment_from_boundary(boundary, A, args.close_rings, args.min_segment)
+    k = int(labels.max()) + 1
+    rng = np.random.default_rng(0)
+    palette = rng.integers(60, 256, size=(k, 3)).astype(np.uint8)
+    np.save(out / f"{name}_segments.npy", labels)
+    write_ply(out / f"{name}_segments.ply", V, F, palette[labels])
+    print(f"segmentation: {k} segments, saved to {out}")
 
 
 if __name__ == "__main__":
