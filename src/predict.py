@@ -4,6 +4,7 @@ Segment a mesh into parts with the trained boundary model.
 Usage (from the project root):
     python src/predict.py 47                    # a benchmark mesh by number
     python src/predict.py path/to/mesh.off      # any .off mesh
+    python src/predict.py 47 --split            # also save every part as its own mesh
     python src/predict.py 47 --boundary         # also save the predicted boundary (debugging)
 
 Outputs go to predictions/<name>/ :
@@ -11,6 +12,7 @@ Outputs go to predictions/<name>/ :
     <name>_prob.ply        mesh colored by probability (blue = low, red = high)
     <name>_segments.npy    segment label per vertex
     <name>_segments.ply    mesh colored by segment
+    parts/<name>_part<label>.ply   one closed mesh per segment, holes filled    (with --split)
     <name>_boundary.ply    predicted boundary vertices in red, before gaps are closed:
                            what the segmentation starts from    (with --boundary)
 Open the .ply files in MeshLab, Blender, or any viewer that shows vertex colors.
@@ -26,7 +28,8 @@ import feature_processing as fp
 from feature_processing import build_features, vertex_adjacency
 from correction_network import part_sums, remove_cuts
 from segmentation import segment_closed
-from train import MESH_DIR, MODEL_PATH, ROOT, dilate, make_model, sigmoid
+from split_parts import split_parts
+from train import MESH_DIR, MODEL_PATH, ROOT, dilate, face_labels, make_model, sigmoid
 
 
 # ---------------------------------------------------------------- model
@@ -147,6 +150,20 @@ def write_ply(path, V, F, colors):
         np.savetxt(f, np.column_stack([np.full(len(F), 3), F]), fmt="%d %d %d %d")
 
 
+def write_parts(folder, name, V, F, labels, palette):
+    """Save every segment as a closed mesh of its own, in its color from <name>_segments.ply."""
+    folder.mkdir(exist_ok=True)
+    for old in folder.glob(f"{name}_part*.ply"):  # an earlier run may have had more parts
+        old.unlink()
+    parts, n_filled, n_bent = split_parts(V, F, face_labels(F, labels))
+    for label, points, faces in parts:
+        write_ply(folder / f"{name}_part{label}.ply", points, faces,
+                  np.tile(palette[label], (len(points), 1)))
+    print(f"split into {len(parts)} parts, {n_filled} holes filled, saved to {folder}")
+    if n_bent:
+        print(f"  holes that bend too much for a flat filling: {n_bent} (closed, but not flat)")
+
+
 # ---------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser(description="Predict mesh boundaries with the trained model.")
@@ -156,6 +173,9 @@ def main():
                     help="boundary probability cutoff (0 to 1), overrides the saved one")
     ap.add_argument("--top-fraction", type=float, default=None,
                     help="flag this share of vertices as boundary instead (e.g. 0.03)")
+    ap.add_argument("--split", action="store_true",
+                    help="also save every part as its own mesh file, with the holes left by "
+                         "the cuts filled")
     ap.add_argument("--boundary", action="store_true",
                     help="also save the predicted boundary the segmentation starts from, "
                          "for debugging")
@@ -220,6 +240,8 @@ def main():
     np.save(out / f"{name}_segments.npy", labels)
     write_ply(out / f"{name}_segments.ply", V, F, palette[labels])
     print(f"segmentation: {k} segments, saved to {out}")
+    if args.split:
+        write_parts(out / "parts", name, V, F, labels, palette)
 
 
 if __name__ == "__main__":
