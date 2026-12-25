@@ -1,10 +1,13 @@
 import igl
 import numpy as np
 from scipy import ndimage, sparse
+from scipy.spatial import cKDTree
 
 # Neighborhood sizes for the "difference from surroundings" features,
 # as a fraction of the mesh diagonal (so they mean the same on dense and coarse meshes)
 NEIGHBOR_SCALES = (0.02, 0.06)
+# Radii for the directional features, also as a fraction of the mesh diagonal
+DIRECTION_SCALES = (0.03, 0.08)
 BASE_FEATURES = ["max principal curvature", "min principal curvature", "local thickness"]
 
 
@@ -176,13 +179,78 @@ def vertex_adjacency(faces, n):
     return A
 
 
-def feature_names(use_neighbors):
+def directional_features(V, F, x, chunk=1000):
+    """
+    How the surface changes from one direction to another around each vertex. A part
+    boundary usually has different shape on its two sides, which averages over the
+    whole neighborhood cannot show.
+      x: (n, 3) array from base_values()
+    For each radius in DIRECTION_SCALES, and for log thickness, max and min curvature:
+      - side difference: large when the value is high on one side and low on the other
+      - axis difference: large when it is high on two opposite sides and low in between,
+        like along and across a crease
+    Returns (n, 12) float32. Neighbors are weighted by surface area, and those facing
+    away (the far side of a thin part) are ignored.
+    """
+    n = len(V)
+    P = V / np.linalg.norm(V.max(axis=0) - V.min(axis=0))
+    N = np.nan_to_num(igl.per_vertex_normals(P, F))
+    corners = P[F]
+    area = np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1)
+    weight = np.bincount(F.ravel(), np.repeat(area, 3), n) + 1e-12
+    edge = igl.avg_edge_length(P, F)
+
+    x = np.where(np.isfinite(x), x, np.nanmedian(np.where(np.isfinite(x), x, np.nan), axis=0))
+    values = np.column_stack([np.log(np.maximum(x[:, 2], 1e-4)), np.clip(x[:, :2], -200, 200)])
+
+    # Two perpendicular directions along the surface at each vertex, to measure angles in
+    helper = np.where(np.abs(N[:, :1]) < 0.9, [[1.0, 0.0, 0.0]], [[0.0, 1.0, 0.0]])
+    e1 = np.cross(N, helper)
+    e1 /= np.linalg.norm(e1, axis=1, keepdims=True) + 1e-12
+    e2 = np.cross(N, e1)
+
+    tree = cKDTree(P)
+    out = np.zeros((n, 6 * len(DIRECTION_SCALES)))
+    for k, scale in enumerate(DIRECTION_SCALES):
+        radius = max(scale, 2.5 * edge)  # coarse meshes still need a few neighbors
+        for s in range(0, n, chunk):
+            v = np.arange(s, min(s + chunk, n))
+            near = cKDTree(P[v]).sparse_distance_matrix(tree, radius, output_type="coo_matrix")
+            i, j = near.row, near.col
+            keep = (np.sum(N[v][i] * N[j], axis=1) > 0) & (j != v[i])
+            i, j = i[keep], j[keep]
+
+            # Direction to each neighbor as a unit vector (c, d) along the surface
+            offset = P[j] - P[v][i]
+            c, d = np.sum(offset * e1[v][i], axis=1), np.sum(offset * e2[v][i], axis=1)
+            r = np.hypot(c, d)
+            c, d = np.where(r > 0, c / np.maximum(r, 1e-300), 1.0), d / np.maximum(r, 1e-300)
+
+            def weighted(q):
+                return sparse.csr_matrix((weight[j] * q, (i, j)), shape=(len(v), n))
+
+            total = np.bincount(i, weight[j], len(v))[:, None] + 1e-12
+            mean = (weighted(np.ones(len(j))) @ values) / total
+            # (c, d) is the direction itself; the second pair is the same at opposite sides
+            for m, parts in enumerate(((c, d), (c * c - d * d, 2 * c * d))):
+                sums = []
+                for q in parts:
+                    M = weighted(q)
+                    sums.append((M @ values - np.asarray(M.sum(axis=1)).reshape(-1, 1) * mean) / total)
+                out[v, 6 * k + m:6 * k + 6:2] = np.hypot(*sums)
+    return np.nan_to_num(out).astype(np.float32)
+
+
+def feature_names(use_neighbors, use_directional=False):
     names = list(BASE_FEATURES)
-    if not use_neighbors:
-        return names
-    for s in NEIGHBOR_SCALES:
-        names += [f"{n} minus local mean (radius {s:g} of size)" for n in BASE_FEATURES]
-    names += [f"{n}, avg change to neighbors" for n in BASE_FEATURES]
+    if use_neighbors:
+        for s in NEIGHBOR_SCALES:
+            names += [f"{n} minus local mean (radius {s:g} of size)" for n in BASE_FEATURES]
+        names += [f"{n}, avg change to neighbors" for n in BASE_FEATURES]
+    if use_directional:
+        for s in DIRECTION_SCALES:
+            for n in ("log thickness", "max curvature", "min curvature"):
+                names += [f"{n}, {kind} difference (radius {s:g})" for kind in ("side", "axis")]
     return names
 
 
