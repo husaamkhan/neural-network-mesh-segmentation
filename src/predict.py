@@ -24,6 +24,7 @@ from scipy.sparse.csgraph import connected_components
 
 import feature_processing as fp
 from feature_processing import build_features, vertex_adjacency
+from correction_network import part_sums, remove_cuts
 from segmentation import segment_closed
 from train import MESH_DIR, MODEL_PATH, ROOT, dilate, make_model, sigmoid
 
@@ -46,23 +47,28 @@ def load_model(path):
 
 
 def predict_mesh(model, ckpt, mesh_path):
-    """Return (V, F, A, logits) for one mesh. Vertices with non-finite features get -inf."""
+    """
+    Return (V, F, A, x, logits) for one mesh, with the input features x before
+    standardizing. Vertices with non-finite features get logit -inf.
+    """
     V, F, _, thick = fp.load_mesh_data(str(mesh_path))
     k_max, k_min = fp.principal_curvatures_scaled(V, F)
     raw = fp.base_values(thick, k_max, k_min)
     ok = np.isfinite(raw).all(axis=1)
     A = vertex_adjacency(F, len(V))
     x = build_features(V, A, raw, ckpt.get("use_neighbors", False))
+    if ckpt.get("use_directional", False):
+        x = np.hstack([x, fp.directional_features(V, F, raw)])
     if x.shape[1] != ckpt["n_inputs"]:
         raise SystemExit(f"model expects {ckpt['n_inputs']} features but this code builds "
                          f"{x.shape[1]}: retrain with train.py")
-    x = ((x - ckpt["mean"]) / ckpt["std"]).astype(np.float32)
+    scaled = ((x - ckpt["mean"]) / ckpt["std"]).astype(np.float32)
     logits = np.full(len(x), -np.inf, dtype=np.float32)
     with torch.no_grad():
-        logits[ok] = model(torch.from_numpy(x[ok])).squeeze(1).numpy()
+        logits[ok] = model(torch.from_numpy(scaled[ok])).squeeze(1).numpy()
     if (~ok).any():
         print(f"warning: {int((~ok).sum())} vertices had non-finite features (set to probability 0)")
-    return V, F, A, logits
+    return V, F, A, x, logits
 
 
 def choose_threshold(logits, ckpt, args):
@@ -158,6 +164,9 @@ def main():
                          "simple: remove the boundary and take the connected pieces")
     ap.add_argument("--max-gap", type=float, default=0.3,
                     help="closed method: largest boundary gap to close, as a fraction of mesh size")
+    ap.add_argument("--cut-level", type=float, default=None,
+                    help="closed method: remove cuts that score below this (0 to 1, 0 keeps all). "
+                         "Default: the value saved with the model")
     ap.add_argument("--close-rings", type=int, default=1,
                     help="simple method: grow the boundary by this many rings before segmenting")
     ap.add_argument("--min-segment", type=float, default=0.01,
@@ -173,7 +182,7 @@ def main():
 
     model, ckpt = load_model(args.model)
     print(f"computing features for {mesh_path.name} (thickness can take a while)...")
-    V, F, A, logits = predict_mesh(model, ckpt, mesh_path)
+    V, F, A, x, logits = predict_mesh(model, ckpt, mesh_path)
 
     prob = sigmoid(logits).astype(np.float32)
     thr = choose_threshold(logits, ckpt, args)
@@ -195,6 +204,14 @@ def main():
     if args.segment_method == "closed":
         labels = segment_closed(V, A, logits, thr, max_gap=args.max_gap,
                                 min_fraction=args.min_segment)
+        level = args.cut_level
+        if level is None:  # models from before the correction network call it min_support
+            level = ckpt.get("cut_level", ckpt.get("min_support", 0.0))
+        if level > 0:
+            n_before = int(labels.max()) + 1
+            labels = remove_cuts(labels, part_sums(labels, V, F, A, x, logits, thr),
+                                 ckpt.get("correction_network"), level)
+            print(f"removing unlikely cuts: {n_before} segments -> {int(labels.max()) + 1}")
     else:
         labels = segment_from_boundary(boundary, A, args.close_rings, args.min_segment)
     k = int(labels.max()) + 1

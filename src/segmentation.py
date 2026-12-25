@@ -17,6 +17,8 @@ where the surface is flat). This module completes them:
      across any gap to close the loop.
   4. Combine the cuts into segments, clean up small pieces, and smooth the labels so
      the cut through a gap is short instead of jagged.
+
+The result has some cuts people would not make. correction_network.py removes those afterwards.
 """
 import numpy as np
 from scipy import sparse

@@ -3,7 +3,8 @@ Train, validate and test a per-vertex mesh boundary classifier
 on the Princeton Segmentation Benchmark.
 
 Input:  per-vertex features: max and min principal curvature and local thickness, plus how each differs
-        from the surrounding vertices at two scales (see build_features)
+        from the surrounding vertices at two scales (see build_features) and how each
+        changes from one side of the vertex to the other (see directional_features)
 Target: fraction of human segmentations that put a boundary at the vertex (0 to 1),
         optionally blurred over neighboring vertices (--blur-rings)
 Model:  inputs -> hidden (ReLU) -> 1, trained with Adam and BCEWithLogitsLoss
@@ -11,14 +12,18 @@ Model:  inputs -> hidden (ReLU) -> 1, trained with Adam and BCEWithLogitsLoss
 Evaluation reports strict per-vertex metrics and tolerant metrics, where a
 prediction within --tol-rings edges of a true boundary counts as a match.
 
-The cutoff saved with the model is the one whose finished segmentations are closest
-to the human ones on the validation meshes. To redo only that step for an existing
+A second, small network then learns which cuts of the finished segmentation to keep (see
+correction_network.py). It needs the directional features.
+
+The cutoff and cut level saved with the model are the ones whose finished segmentations
+are closest to the human ones on the validation meshes. To redo only that step for an existing
 model, run: python src/train.py --tune-only
 """
 import argparse
 import multiprocessing
 import os
 import random
+import tempfile
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
@@ -27,10 +32,12 @@ import torch
 from scipy import sparse
 from scipy.stats import rankdata
 from torch import nn
-from torch.utils.data import DataLoader, TensorDataset
+from torch.utils.data import BatchSampler, DataLoader, RandomSampler, TensorDataset
 
-from feature_processing import (base_values, build_features, feature_names,
-                                principal_curvatures_scaled, vertex_adjacency)
+from correction_network import (cut_examples, part_sums, remove_cuts, separation,
+                                train_correction_network)
+from feature_processing import (base_values, build_features, directional_features,
+                                feature_names, principal_curvatures_scaled, vertex_adjacency)
 from segmentation import segment_closed
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -45,6 +52,11 @@ SWEEP_FRACTIONS = [0.002, 0.005, 0.01, 0.02, 0.03, 0.05, 0.08, 0.12, 0.20]
 # The same, when choosing the cutoff used for segmentation. Closing loops works best with
 # a more generous boundary than exact vertex matching does
 SEG_SWEEP_FRACTIONS = [0.03, 0.05, 0.07, 0.09, 0.11, 0.13, 0.16, 0.20]
+# How well a cut has to score to be kept, tried in the same search (see correction_network.py)
+CUT_LEVELS = [0.0, 0.2, 0.3, 0.4, 0.45, 0.5, 0.55, 0.6]
+# The correction network learns from segmentations made at several cutoffs, for more variety
+CUT_TRAIN_FRACTIONS = [0.05, 0.09, 0.13, 0.16, 0.20, 0.30]
+CUT_FOLDS = 5
 
 
 # ---------------------------------------------------------------- features
@@ -154,6 +166,37 @@ def load_curvatures(mesh_id, V, F):
     return pc
 
 
+def load_directional(mesh_id, V, F, raw):
+    """Return the (n, 12) array of directional features, computing and caching on first use."""
+    path = CACHE_DIR / f"{mesh_id}.dir.npy"
+    if path.exists():
+        d = np.load(path)
+        if len(d) == len(V):
+            return d
+    d = directional_features(V, F, raw)
+    tmp = CACHE_DIR / f"{mesh_id}.dir.tmp.npy"
+    np.save(tmp, d)
+    os.replace(tmp, path)
+    return d
+
+
+def mesh_features(mesh_id, V, F, thickness, use_neighbors, use_directional):
+    """All model inputs for one benchmark mesh, and which vertices have finite values."""
+    raw = base_values(thickness, *load_curvatures(mesh_id, V, F).T)
+    x = build_features(V, vertex_adjacency(F, len(V)), raw, use_neighbors)
+    if use_directional:
+        x = np.hstack([x, load_directional(mesh_id, V, F, raw)])
+    return x, np.isfinite(raw).all(axis=1)
+
+
+def _directional_one(mesh_id):
+    """Worker: compute and cache directional features for one mesh."""
+    V, F = read_mesh(mesh_id)
+    thickness = load_mesh(mesh_id)[0][:, 1]
+    load_directional(mesh_id, V, F, base_values(thickness, *load_curvatures(mesh_id, V, F).T))
+    return mesh_id
+
+
 def _curvature_one(mesh_id):
     """Worker: compute and cache principal curvatures for one mesh."""
     V, F = read_mesh(mesh_id)
@@ -172,8 +215,8 @@ def _run_pool(func, todo, workers, label):
             print(f"  [{done}/{len(todo)}] mesh {mesh_id} {label if ok else 'skipped'}")
 
 
-def build_cache(ids, workers):
-    """Compute and cache thickness features and principal curvatures, in parallel."""
+def build_cache(ids, workers, use_directional=True):
+    """Compute and cache the per-vertex features, in parallel."""
     # Stop each worker's math libraries from also spawning threads (avoids oversubscription)
     for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
         os.environ.setdefault(var, "1")
@@ -194,6 +237,16 @@ def build_cache(ids, workers):
     else:
         print("all principal curvatures already cached")
 
+    if not use_directional:
+        return
+    todo = [i for i in ids if (CACHE_DIR / f"{i}.npz").exists()
+            and not (CACHE_DIR / f"{i}.dir.npy").exists()]
+    if todo:
+        print(f"computing directional features for {len(todo)} meshes with {workers} workers...")
+        _run_pool(_directional_one, todo, workers, "ok")
+    else:
+        print("all directional features already cached")
+
 
 def split_ids(ids, seed, train_frac=0.7, val_frac=0.15):
     """Split meshes per category so every split has every category."""
@@ -212,14 +265,15 @@ def split_ids(ids, seed, train_frac=0.7, val_frac=0.15):
     return train, val, test
 
 
-def stack(ids, name, blur_rings, keep_graph, use_neighbors):
+def stack(ids, name, blur_rings, keep_graph, use_neighbors, use_directional):
     """
     Load all meshes in `ids` into one set of arrays.
-      x:   features (see build_features)   y:  raw target (used for all metrics)
+      x:   features (see mesh_features)    y:  raw target (used for all metrics)
       yt:  training target (raw target, blurred over neighbors if blur_rings > 0)
-      cat: category per vertex   A:  block-diagonal vertex adjacency (if keep_graph)
+      cat, mesh: category and mesh number per vertex
+       A:  block-diagonal vertex adjacency (if keep_graph)
     """
-    xs, ys, yts, cats, graphs = [], [], [], [], []
+    xs, ys, yts, cats, meshes, graphs = [], [], [], [], [], []
     dropped = 0
     for i in ids:
         out = load_mesh(i)
@@ -233,15 +287,14 @@ def stack(ids, name, blur_rings, keep_graph, use_neighbors):
             continue
         A = vertex_adjacency(faces, n)
         yt = blur_target(y, A, blur_rings) if blur_rings > 0 else y
-        pc = load_curvatures(i, V, faces)
-        x = base_values(x[:, 1], pc[:, 0], pc[:, 1])  # cached column 1 is thickness
-        ok = np.isfinite(x).all(axis=1)  # drop vertices with NaN/inf features
-        dropped += int((~ok).sum())
-        x = build_features(V, A, x, use_neighbors)
+        # cached column 1 is thickness
+        x, ok = mesh_features(i, V, faces, x[:, 1], use_neighbors, use_directional)
+        dropped += int((~ok).sum())  # drop vertices with NaN/inf features
         xs.append(x[ok])
         ys.append(y[ok])
         yts.append(yt[ok])
         cats.append(np.full(ok.sum(), category(i)))
+        meshes.append(np.full(ok.sum(), i))
         if keep_graph:
             graphs.append(A if ok.all() else A[ok][:, ok])
     data = {
@@ -249,6 +302,7 @@ def stack(ids, name, blur_rings, keep_graph, use_neighbors):
         "y": np.concatenate(ys),
         "yt": np.concatenate(yts),
         "cat": np.concatenate(cats),
+        "mesh": np.concatenate(meshes),
         "A": sparse.block_diag(graphs, format="csr") if keep_graph else None,
     }
     print(f"  {name}: {len(xs)} meshes, {len(data['y'])} vertices, "
@@ -343,8 +397,10 @@ def fit(model, data, loss_fn, device, args, verbose=True):
     x_tr, yt_tr, x_va, yt_va, y_va = data
     true_va = y_va >= 0.5
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
-    loader = DataLoader(TensorDataset(torch.from_numpy(x_tr), torch.from_numpy(yt_tr)),
-                        batch_size=args.batch_size, shuffle=True)
+    dataset = TensorDataset(torch.from_numpy(x_tr), torch.from_numpy(yt_tr))
+    # Fetch each batch in one go: much faster than one vertex at a time, same batches
+    loader = DataLoader(dataset, batch_size=None, sampler=BatchSampler(
+        RandomSampler(dataset), args.batch_size, drop_last=False))
 
     best_loss, best_state, bad_epochs = float("inf"), None, 0
     for epoch in range(1, args.epochs + 1):
@@ -503,7 +559,7 @@ def tolerant_section(title, val_logits, test_logits, va, te, rings, show_table):
     return thr
 
 
-# ---------------------------------------------------------------- segmentation cutoff
+# ---------------------------------------------------------------- segmentation error
 def rand_error(a, b):
     """1 - Rand index: share of face pairs that two labelings group differently (0 = same)."""
     n, k = len(a), int(b.max()) + 1
@@ -516,50 +572,165 @@ def mesh_logits(model, ckpt, mesh_id, device):
     """Boundary score per vertex from the cached features (-inf where features are not finite)."""
     x, _ = load_mesh(mesh_id)
     V, F = read_mesh(mesh_id)
-    raw = base_values(x[:, 1], *load_curvatures(mesh_id, V, F).T)
-    ok = np.isfinite(raw).all(axis=1)
-    x = build_features(V, vertex_adjacency(F, len(V)), raw, ckpt["use_neighbors"])
+    x, ok = mesh_features(mesh_id, V, F, x[:, 1], ckpt["use_neighbors"],
+                          ckpt.get("use_directional", False))
     x = ((x - ckpt["mean"]) / ckpt["std"]).astype(np.float32)
     logits = np.full(len(x), -np.inf, dtype=np.float32)
     logits[ok] = predict_logits(model, x[ok], device)
     return logits
 
 
-def _segmentation_errors(job):
-    """Worker: mean Rand error against all human segmentations, for each threshold."""
-    mesh_id, logits, thresholds = job
-    V, F = read_mesh(mesh_id)
-    A = vertex_adjacency(F, len(V))
+def human_labels(mesh_id, n_faces):
+    """All human segmentations of a mesh, as part numbers 0, 1, 2... per face."""
     humans = [np.loadtxt(p, dtype=np.int64) for p in sorted((SEG_DIR / str(mesh_id)).glob("*.seg"))]
-    humans = [np.unique(h, return_inverse=True)[1] for h in humans if len(h) == len(F)]
-    errors = []
+    return [np.unique(h, return_inverse=True)[1] for h in humans if len(h) == n_faces]
+
+
+def face_labels(F, labels):
+    """Majority label of each face's three vertices."""
+    a, b, c = labels[F].T
+    return np.where(b == c, b, a)
+
+
+def proposals(V, F, x, logits, thresholds):
+    """For each threshold: the segments after closing loops, and the sums their cuts need."""
+    A = vertex_adjacency(F, len(V))
     for thr in thresholds:
-        a, b, c = segment_closed(V, A, logits, thr, verbose=False)[F].T
-        faces = np.where(b == c, b, a)  # majority label of the face's three vertices
-        errors.append(np.mean([rand_error(faces, h) for h in humans]))
-    return errors
+        labels = segment_closed(V, A, logits, thr, verbose=False)
+        yield labels, part_sums(labels, V, F, A, x, logits, thr)
 
 
-def segmentation_threshold(model, ckpt, val_ids, test_ids, device, workers):
-    """Pick the cutoff with the lowest segmentation error on validation, then report test."""
-    print("\n=== SEGMENTATION CUTOFF (1 - Rand index against humans, lower is better) ===")
+def load_inputs(mesh_id, ckpt):
+    """Return (V, F, x) with the model inputs x before standardizing."""
+    V, F = read_mesh(mesh_id)
+    x, _ = mesh_features(mesh_id, V, F, load_mesh(mesh_id)[0][:, 1], ckpt["use_neighbors"],
+                         ckpt.get("use_directional", False))
+    return V, F, x
+
+
+def _segmentation_errors(job):
+    """
+    Worker: mean Rand error against all human segmentations, for each threshold and,
+    within it, each cut level.
+    The last value returned is the same error for the humans compared with each other.
+    """
+    mesh_id, ckpt, logits, thresholds, levels = job
+    V, F, x = load_inputs(mesh_id, ckpt)
+    humans = human_labels(mesh_id, len(F))
+    errors = []
+    for labels, sums in proposals(V, F, x, logits, thresholds):
+        for level in levels:
+            faces = face_labels(F, remove_cuts(labels, sums, ckpt.get("correction_network"), level))
+            errors.append(np.mean([rand_error(faces, h) for h in humans]))
+    pairs = [rand_error(a, b) for i, a in enumerate(humans) for b in humans[:i]]
+    return errors + [np.mean(pairs) if pairs else np.nan]
+
+
+# ---------------------------------------------------------------- correction network
+def _train_fold(job):
+    """Worker: train the boundary network without one fold of the training meshes."""
+    folder, fold, args, n_inputs, pos_weight = job
+    torch.set_num_threads(1)
+    torch.manual_seed(args.seed)
+    d = {k: np.load(Path(folder) / f"{k}.npy", mmap_mode="r")
+         for k in ("x", "yt", "fold", "xv", "ytv", "yv")}
+    keep = d["fold"] != fold
+    data = (d["x"][keep], d["yt"][keep], *(np.array(d[k]) for k in ("xv", "ytv", "yv")))
+    model = make_model(args.hidden, n_inputs)
+    return fit(model, data, nn.BCEWithLogitsLoss(pos_weight=torch.tensor([pos_weight])), "cpu",
+               args, verbose=False)
+
+
+def _cut_examples(job):
+    """Worker: training examples for the correction network from one mesh."""
+    mesh_id, ckpt, thresholds, seed = job
+    model = make_model(ckpt["hidden"], ckpt["n_inputs"])
+    model.load_state_dict(ckpt["state"])
+    logits = mesh_logits(model, ckpt, mesh_id, "cpu")
+    V, F, x = load_inputs(mesh_id, ckpt)
+    humans = human_labels(mesh_id, len(F))
+    rng = np.random.default_rng([seed, mesh_id])
+    out = []
+    for labels, sums in proposals(V, F, x, logits, thresholds):
+        separated = separation(face_labels(F, labels), humans, int(labels.max()) + 1)
+        out.append(cut_examples(sums, separated, rng))
+    return [e for e in out if e is not None]
+
+
+def build_correction_network(ckpt, tr, va, val_logits, pos_weight, args):
+    """
+    Train the network that decides which cuts to keep (see correction_network.py).
+
+    It has to learn from cuts as they look on new meshes. On its own training meshes the
+    boundary network is unrealistically good, so they are divided into CUT_FOLDS groups and
+    each group is segmented by a boundary network trained without it.
+    """
+    print("\n=== CORRECTION NETWORK (which cuts to keep) ===")
+    train_ids, val_ids = (list(dict.fromkeys(d["mesh"].tolist())) for d in (tr, va))
+    fold_of = {i: k % CUT_FOLDS for k, i in enumerate(train_ids)}
+    thresholds = [float(np.quantile(val_logits, 1 - f)) for f in CUT_TRAIN_FRACTIONS]
+    spawn = multiprocessing.get_context("spawn")
+    print(f"  training {CUT_FOLDS} boundary networks, each without 1/{CUT_FOLDS} of the training meshes...")
+    with tempfile.TemporaryDirectory() as folder:
+        fold = np.vectorize(fold_of.get, otypes=[np.int8])(tr["mesh"])
+        for name, a in (("x", tr["x"]), ("yt", tr["yt"]), ("fold", fold),
+                        ("xv", va["x"]), ("ytv", va["yt"]), ("yv", va["y"])):
+            np.save(Path(folder) / f"{name}.npy", a)
+        with ProcessPoolExecutor(min(CUT_FOLDS, args.workers), mp_context=spawn) as ex:
+            states = list(ex.map(_train_fold, [(folder, k, args, ckpt["n_inputs"], pos_weight)
+                                               for k in range(CUT_FOLDS)]))
+    print("  collecting cuts...")
+    jobs = [(i, {**ckpt, "state": states[fold_of[i]]}, thresholds, args.seed) for i in train_ids]
+    jobs += [(i, ckpt, thresholds, args.seed) for i in val_ids]
+    with ProcessPoolExecutor(args.workers, mp_context=spawn) as ex:
+        examples = list(ex.map(_cut_examples, jobs))
+    n = len(train_ids)
+    train, val = (sum(part, []) for part in (examples[:n], examples[n:]))
+    return train_correction_network(train, val, args.seed)
+
+
+# ---------------------------------------------------------------- segmentation settings
+def tune_segmentation(model, ckpt, val_ids, test_ids, device, workers):
+    """
+    Pick the cutoff and cut level with the lowest segmentation error on
+    validation, then report test. Returns them as a dict to store in the checkpoint.
+    """
+    print("\n=== SEGMENTATION SETTINGS (1 - Rand index against humans, lower is better) ===")
     val = {i: mesh_logits(model, ckpt, i, device) for i in val_ids if load_mesh(i) is not None}
     test = {i: mesh_logits(model, ckpt, i, device) for i in test_ids if load_mesh(i) is not None}
     pooled = np.concatenate(list(val.values()))
     thresholds = [float(np.quantile(pooled, 1 - f)) for f in SEG_SWEEP_FRACTIONS]
     # spawn: forking after torch has started its threads can hang
     with ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn")) as ex:
-        errors = np.mean(list(ex.map(_segmentation_errors,
-                                     [(i, z, thresholds) for i, z in val.items()])), axis=0)
-        print("    flagged   prob thr   val error")
-        for frac, thr, e in zip(SEG_SWEEP_FRACTIONS, thresholds, errors):
-            print(f"    {frac:7.3f}   {sigmoid(thr):8.3f}   {e:9.4f}")
-        thr = thresholds[int(errors.argmin())]
-        test_err = np.mean(list(ex.map(_segmentation_errors,
-                                       [(i, z, [thr]) for i, z in test.items()])))
+        val_all = np.array(list(ex.map(_segmentation_errors,
+                                       [(i, ckpt, z, thresholds, CUT_LEVELS) for i, z in val.items()])))
+        errors = val_all[:, :-1].mean(axis=0)
+        print("  validation error for each cutoff (rows) and cut level (columns):")
+        print("    flagged   prob thr  " + "".join(f"{s:9.2f}" for s in CUT_LEVELS))
+        table = errors.reshape(len(thresholds), len(CUT_LEVELS))
+        for frac, thr, row in zip(SEG_SWEEP_FRACTIONS, thresholds, table):
+            print(f"    {frac:7.3f}   {sigmoid(thr):8.3f}  " + "".join(f"{e:9.4f}" for e in row))
+        best = int(errors.argmin())
+        thr = thresholds[best // len(CUT_LEVELS)]
+        level = CUT_LEVELS[best % len(CUT_LEVELS)]
+        test_all = np.array(list(ex.map(_segmentation_errors,
+                                        [(i, ckpt, z, [thr], [level]) for i, z in test.items()])))
     print(f"  chosen on validation: probability threshold {sigmoid(thr):.3f}, "
-          f"val error {errors.min():.4f}, test error {test_err:.4f}")
-    return thr
+          f"cut level {level:.2f}, val error {errors[best]:.4f}, "
+          f"test error {test_all[:, 0].mean():.4f}")
+    print(f"  humans compared with each other: val {np.nanmean(val_all[:, -1]):.4f}, "
+          f"test {np.nanmean(test_all[:, -1]):.4f}")
+
+    print("  per category (only a few meshes each, so expect noise):")
+    print("    meshes       val error  (humans)   test error  (humans)")
+    val_cat = np.array([category(i) for i in val])
+    test_cat = np.array([category(i) for i in test])
+    for c in np.unique(np.concatenate([val_cat, test_cat])):
+        v, t = val_all[val_cat == c], test_all[test_cat == c]
+        cells = [x.mean() if len(x) else np.nan for x in (v[:, best], v[:, -1], t[:, 0], t[:, -1])]
+        print(f"    {c * 20 + 1:3d}-{c * 20 + 20:3d}      {cells[0]:8.4f}  ({cells[1]:.4f})"
+              f"     {cells[2]:8.4f}  ({cells[3]:.4f})")
+    return {"threshold": thr, "cut_level": level}
 
 
 # ---------------------------------------------------------------- main
@@ -578,11 +749,16 @@ def main():
     ap.add_argument("--workers", type=int, default=max(1, min(8, (os.cpu_count() or 2) // 2)),
                     help="processes for the first-run feature computation")
     ap.add_argument("--base-features-only", action="store_true",
-                    help="use only curvature and thickness (no neighbor-based features)")
+                    help="use only curvature and thickness (no neighbor or directional features)")
+    ap.add_argument("--no-directional", action="store_true",
+                    help="leave out the directional features")
+    ap.add_argument("--no-correction-network", action="store_true",
+                    help="only remove cuts with little predicted boundary along them, "
+                         "without training a network for it")
     ap.add_argument("--no-baseline", action="store_true",
                     help="skip training the logistic regression baseline")
     ap.add_argument("--tune-only", action="store_true",
-                    help="keep the saved model and only choose its segmentation cutoff again")
+                    help="keep the saved model and only choose its segmentation settings again")
     args = ap.parse_args()
 
     random.seed(args.seed)
@@ -594,23 +770,26 @@ def main():
     train_ids, val_ids, test_ids = split_ids(ids, args.seed)
     print(f"meshes: {len(train_ids)} train, {len(val_ids)} val, {len(test_ids)} test")
 
-    build_cache(ids, args.workers)
+    use_neighbors = not args.base_features_only
+    use_directional = use_neighbors and not args.no_directional
     if args.tune_only:
         ckpt = torch.load(MODEL_PATH, map_location="cpu", weights_only=False)
+        use_directional = ckpt.get("use_directional", False)
+    build_cache(ids, args.workers, use_directional)
+    if args.tune_only:
         model = make_model(ckpt["hidden"], ckpt["n_inputs"]).to(device)
         model.load_state_dict(ckpt["state"])
-        thr = segmentation_threshold(model, ckpt, val_ids, test_ids, device, args.workers)
-        torch.save({**ckpt, "threshold": thr}, MODEL_PATH)
-        print(f"saved cutoff to {MODEL_PATH}")
+        settings = tune_segmentation(model, ckpt, val_ids, test_ids, device, args.workers)
+        torch.save({**ckpt, **settings}, MODEL_PATH)
+        print(f"saved settings to {MODEL_PATH}")
         return
     print("loading cached features and mesh connectivity...")
-    use_neighbors = not args.base_features_only
-    names = feature_names(use_neighbors)
+    names = feature_names(use_neighbors, use_directional)
     n_inputs = len(names)
     print(f"{n_inputs} input features")
-    tr = stack(train_ids, "train", args.blur_rings, False, use_neighbors)
-    va = stack(val_ids, "val", args.blur_rings, True, use_neighbors)
-    te = stack(test_ids, "test", args.blur_rings, True, use_neighbors)
+    tr = stack(train_ids, "train", args.blur_rings, False, use_neighbors, use_directional)
+    va = stack(val_ids, "val", args.blur_rings, True, use_neighbors, use_directional)
+    te = stack(test_ids, "test", args.blur_rings, True, use_neighbors, use_directional)
 
     base_rate_report({"train": tr["y"], "val": va["y"], "test": te["y"]},
                      blurred=tr["yt"] if args.blur_rings > 0 else None)
@@ -636,7 +815,8 @@ def main():
     model = make_model(args.hidden, n_inputs).to(device)
     best_state = fit(model, data, loss_fn, device, args)
     ckpt = {"state": best_state, "hidden": args.hidden, "mean": mean, "std": std,
-            "n_inputs": n_inputs, "use_neighbors": use_neighbors}
+            "n_inputs": n_inputs, "use_neighbors": use_neighbors,
+            "use_directional": use_directional}
     MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
     torch.save(ckpt, MODEL_PATH)
 
@@ -656,10 +836,13 @@ def main():
     # ---- tolerant results
     thr = tolerant_section("TOLERANT RESULTS", val_logits, test_logits, va, te,
                            args.tol_rings, show_table=True)
-    # Save the segmentation cutoff (as a logit) with the model so predict.py can use it.
+    if use_directional and not args.no_correction_network:
+        ckpt["correction_network"] = build_correction_network(ckpt, tr, va, val_logits,
+                                                              pos_weight.item(), args)
+    # Save the segmentation settings (cutoff as a logit) with the model so predict.py can use it.
     # `thr` above is only used for the vertex-level reports
-    seg_thr = segmentation_threshold(model, ckpt, val_ids, test_ids, device, args.workers)
-    torch.save({**ckpt, "threshold": seg_thr}, MODEL_PATH)
+    settings = tune_segmentation(model, ckpt, val_ids, test_ids, device, args.workers)
+    torch.save({**ckpt, **settings}, MODEL_PATH)
 
     # ---- baseline: logistic regression
     if not args.no_baseline:
