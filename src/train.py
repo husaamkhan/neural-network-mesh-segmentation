@@ -10,8 +10,13 @@ Model:  inputs -> hidden (ReLU) -> 1, trained with Adam and BCEWithLogitsLoss
 
 Evaluation reports strict per-vertex metrics and tolerant metrics, where a
 prediction within --tol-rings edges of a true boundary counts as a match.
+
+The cutoff saved with the model is the one whose finished segmentations are closest
+to the human ones on the validation meshes. To redo only that step for an existing
+model, run: python src/train.py --tune-only
 """
 import argparse
+import multiprocessing
 import os
 import random
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -26,6 +31,7 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from feature_processing import (base_values, build_features, feature_names,
                                 principal_curvatures_scaled, vertex_adjacency)
+from segmentation import segment_closed
 
 ROOT = Path(__file__).resolve().parent.parent
 MESH_DIR = ROOT / "dataset" / "meshes"
@@ -36,6 +42,9 @@ DIAG_DIR = ROOT / "diagnostics"
 
 # Share of vertices predicted as boundary, tried when searching for a threshold
 SWEEP_FRACTIONS = [0.002, 0.005, 0.01, 0.02, 0.03, 0.05, 0.08, 0.12, 0.20]
+# The same, when choosing the cutoff used for segmentation. Closing loops works best with
+# a more generous boundary than exact vertex matching does
+SEG_SWEEP_FRACTIONS = [0.03, 0.05, 0.07, 0.09, 0.11, 0.13, 0.16, 0.20]
 
 
 # ---------------------------------------------------------------- features
@@ -494,6 +503,65 @@ def tolerant_section(title, val_logits, test_logits, va, te, rings, show_table):
     return thr
 
 
+# ---------------------------------------------------------------- segmentation cutoff
+def rand_error(a, b):
+    """1 - Rand index: share of face pairs that two labelings group differently (0 = same)."""
+    n, k = len(a), int(b.max()) + 1
+    both = np.bincount(a * k + b).astype(float)
+    na, nb = np.bincount(a).astype(float), np.bincount(b).astype(float)
+    return ((na ** 2).sum() + (nb ** 2).sum() - 2 * (both ** 2).sum()) / (n * (n - 1))
+
+
+def mesh_logits(model, ckpt, mesh_id, device):
+    """Boundary score per vertex from the cached features (-inf where features are not finite)."""
+    x, _ = load_mesh(mesh_id)
+    V, F = read_mesh(mesh_id)
+    raw = base_values(x[:, 1], *load_curvatures(mesh_id, V, F).T)
+    ok = np.isfinite(raw).all(axis=1)
+    x = build_features(V, vertex_adjacency(F, len(V)), raw, ckpt["use_neighbors"])
+    x = ((x - ckpt["mean"]) / ckpt["std"]).astype(np.float32)
+    logits = np.full(len(x), -np.inf, dtype=np.float32)
+    logits[ok] = predict_logits(model, x[ok], device)
+    return logits
+
+
+def _segmentation_errors(job):
+    """Worker: mean Rand error against all human segmentations, for each threshold."""
+    mesh_id, logits, thresholds = job
+    V, F = read_mesh(mesh_id)
+    A = vertex_adjacency(F, len(V))
+    humans = [np.loadtxt(p, dtype=np.int64) for p in sorted((SEG_DIR / str(mesh_id)).glob("*.seg"))]
+    humans = [np.unique(h, return_inverse=True)[1] for h in humans if len(h) == len(F)]
+    errors = []
+    for thr in thresholds:
+        a, b, c = segment_closed(V, A, logits, thr, verbose=False)[F].T
+        faces = np.where(b == c, b, a)  # majority label of the face's three vertices
+        errors.append(np.mean([rand_error(faces, h) for h in humans]))
+    return errors
+
+
+def segmentation_threshold(model, ckpt, val_ids, test_ids, device, workers):
+    """Pick the cutoff with the lowest segmentation error on validation, then report test."""
+    print("\n=== SEGMENTATION CUTOFF (1 - Rand index against humans, lower is better) ===")
+    val = {i: mesh_logits(model, ckpt, i, device) for i in val_ids if load_mesh(i) is not None}
+    test = {i: mesh_logits(model, ckpt, i, device) for i in test_ids if load_mesh(i) is not None}
+    pooled = np.concatenate(list(val.values()))
+    thresholds = [float(np.quantile(pooled, 1 - f)) for f in SEG_SWEEP_FRACTIONS]
+    # spawn: forking after torch has started its threads can hang
+    with ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn")) as ex:
+        errors = np.mean(list(ex.map(_segmentation_errors,
+                                     [(i, z, thresholds) for i, z in val.items()])), axis=0)
+        print("    flagged   prob thr   val error")
+        for frac, thr, e in zip(SEG_SWEEP_FRACTIONS, thresholds, errors):
+            print(f"    {frac:7.3f}   {sigmoid(thr):8.3f}   {e:9.4f}")
+        thr = thresholds[int(errors.argmin())]
+        test_err = np.mean(list(ex.map(_segmentation_errors,
+                                       [(i, z, [thr]) for i, z in test.items()])))
+    print(f"  chosen on validation: probability threshold {sigmoid(thr):.3f}, "
+          f"val error {errors.min():.4f}, test error {test_err:.4f}")
+    return thr
+
+
 # ---------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser()
@@ -513,6 +581,8 @@ def main():
                     help="use only curvature and thickness (no neighbor-based features)")
     ap.add_argument("--no-baseline", action="store_true",
                     help="skip training the logistic regression baseline")
+    ap.add_argument("--tune-only", action="store_true",
+                    help="keep the saved model and only choose its segmentation cutoff again")
     args = ap.parse_args()
 
     random.seed(args.seed)
@@ -525,6 +595,14 @@ def main():
     print(f"meshes: {len(train_ids)} train, {len(val_ids)} val, {len(test_ids)} test")
 
     build_cache(ids, args.workers)
+    if args.tune_only:
+        ckpt = torch.load(MODEL_PATH, map_location="cpu", weights_only=False)
+        model = make_model(ckpt["hidden"], ckpt["n_inputs"]).to(device)
+        model.load_state_dict(ckpt["state"])
+        thr = segmentation_threshold(model, ckpt, val_ids, test_ids, device, args.workers)
+        torch.save({**ckpt, "threshold": thr}, MODEL_PATH)
+        print(f"saved cutoff to {MODEL_PATH}")
+        return
     print("loading cached features and mesh connectivity...")
     use_neighbors = not args.base_features_only
     names = feature_names(use_neighbors)
@@ -578,8 +656,10 @@ def main():
     # ---- tolerant results
     thr = tolerant_section("TOLERANT RESULTS", val_logits, test_logits, va, te,
                            args.tol_rings, show_table=True)
-    # Save the chosen threshold (as a logit) with the model so predict.py can use it
-    torch.save({**ckpt, "threshold": thr}, MODEL_PATH)
+    # Save the segmentation cutoff (as a logit) with the model so predict.py can use it.
+    # `thr` above is only used for the vertex-level reports
+    seg_thr = segmentation_threshold(model, ckpt, val_ids, test_ids, device, args.workers)
+    torch.save({**ckpt, "threshold": seg_thr}, MODEL_PATH)
 
     # ---- baseline: logistic regression
     if not args.no_baseline:
