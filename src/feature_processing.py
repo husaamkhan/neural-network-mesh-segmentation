@@ -117,14 +117,14 @@ def sample_at_vertices(field, inside, origin, h, V):
     return ndimage.map_coordinates(filled, coords, order=1, mode="nearest")
 
 
-def compute_local_thickness(V, F, voxel_size=None, max_voxels=40_000_000):
+def compute_local_thickness(V, F, voxel_size=None, max_voxels=5_000_000):
     if voxel_size is None:
         voxel_size = igl.avg_edge_length(V, F)
 
+    # Very detailed meshes get larger voxels, so that the grid stays a reasonable size
     extent = V.max(axis=0) - V.min(axis=0)
-    n_voxels = np.prod(np.ceil(extent / voxel_size) + 5)
-    if n_voxels > max_voxels:
-        raise ValueError(f"Grid would have {n_voxels:.0f} voxels; increase voxel_size")
+    while np.prod(np.ceil(extent / voxel_size) + 5) > max_voxels:
+        voxel_size *= 1.05
 
     inside, origin, h = voxelize(V, F, voxel_size)
     dist = surface_distance(inside, origin, h, V, F)
@@ -151,24 +151,40 @@ def principal_curvatures_scaled(V, F, radius=5):
     return k_max * diag, k_min * diag
 
 
+def local_thickness_scaled(V, F):
+    """Local thickness (diameter of the largest inscribed sphere at each vertex) divided by
+    the mesh size, so it does not depend on scale."""
+    return compute_local_thickness(V, F) / np.linalg.norm(V.max(axis=0) - V.min(axis=0))
+
+
 def base_values(thickness, k_max, k_min):
     """The per-vertex values the model starts from, as an (n, 3) array. Column order
     matches BASE_FEATURES."""
     return np.column_stack([k_max, k_min, thickness]).astype(np.float32)
 
 
+def read_triangles(path):
+    """
+    Return (V, F) from a mesh file, ready for the features: without points that belong to no
+    triangle, and with the triangles facing outward.
+    """
+    V, F = igl.read_triangle_mesh(str(path))
+    used, renumbered = np.unique(F, return_inverse=True)
+    if len(used) < len(V):
+        print(f"  leaving out {len(V) - len(used)} points that belong to no triangle")
+        V, F = V[used], renumbered.reshape(-1, 3)
+    a, b, c = (V[F] - V.mean(axis=0)).transpose(1, 0, 2)
+    if np.sum(a * np.cross(b, c)) < 0:  # negative volume
+        print("  the triangles face inward, turning them around")
+        F = np.ascontiguousarray(F[:, ::-1])
+    return V, F
+
+
 def load_mesh_data(filepath):
-    # Load the triangle mesh
-    vertices, faces = igl.read_triangle_mesh(filepath)
-
+    vertices, faces = read_triangles(filepath)
     diag = np.linalg.norm(vertices.max(axis=0) - vertices.min(axis=0))
-
     mean_curvatures = compute_mean_curvature(vertices, faces) * diag
-
-    # Local thickness = diameter of largest inscribed sphere at each vertex
-    local_thicknesses = compute_local_thickness(vertices, faces) / diag
-
-    return vertices, faces, mean_curvatures, local_thicknesses
+    return vertices, faces, mean_curvatures, local_thickness_scaled(vertices, faces)
 
 
 # ---------------------------------------------------------------- neighbor features
@@ -248,8 +264,10 @@ def spin_images(V, F, chunk=500):
     """
     The shape of the surface around each vertex, as small pictures. Points spread evenly
     over the surface are sorted into a grid by two distances: how far they are from the
-    line through the vertex along its normal, and how far above or below the vertex. This
-    does not depend on how the mesh is turned.
+    line through the vertex along its normal, and how far above or below the vertex.
+    Turning the mesh can change them in two ways. The mesh size is the diagonal of an upright
+    box, which can change. And flat surface is at height 0, right between two columns, where
+    rounding errors pick one. Fixing the second did not make the model better.
     Returns (n, len(SPIN_IMAGES), SPIN_BINS ** 2) bytes: 0 = no surface there, 255 = all of it.
     """
     n, bins = len(V), SPIN_BINS

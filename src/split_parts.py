@@ -10,6 +10,9 @@ with a flat surface:
      does not fold.
   4. Fill the outline of the rim with triangles, using only the rim's own points.
 
+Holes the mesh already had stay open. Where a cut runs into one, the filling goes straight
+across it.
+
 Two parts that share a rim get the same plane, so they still fit together.
 """
 import numpy as np
@@ -105,15 +108,15 @@ def fill_outline(P):
 
 def split_parts(V, F, face_labels):
     """
-    Return (parts, n_filled, n_bent): the parts as a list of (label, vertices, faces), how
-    many holes were filled, and how many of those were too bent for a flat surface.
-    Holes the mesh already had before splitting are left open.
+    Return (parts, n_filled, n_bent, n_open): the parts as a list of (label, vertices, faces),
+    how many holes were filled, how many of those were too bent for a flat surface, and how
+    many openings are left because the mesh already had a hole there.
     """
     def edges(rim):
         return zip(rim, np.roll(rim, -1))
 
     already_open = {e for rim in hole_rims(F) for e in edges(rim)}
-    parts, n_filled, n_bent = [], 0, 0
+    parts, n_filled, n_bent, n_open = [], 0, 0, 0
     for label in np.unique(face_labels):
         # keep only the vertices of this part and number them from 0
         used, faces = np.unique(F[face_labels == label], return_inverse=True)
@@ -126,7 +129,11 @@ def split_parts(V, F, face_labels):
             owner.update({(a, b): t, (b, c): t, (c, a): t})
         move, steps = np.zeros_like(points), 0
         for rim in rims:
-            if already_open.intersection(edges(used[rim])):
+            # which edges of the rim come from the cut, and were not open before it?
+            cut = [edge not in already_open for edge in edges(used[rim])]
+            n_open += not all(cut)
+            rim = [p for i, p in enumerate(rim) if cut[i] or cut[i - 1]]
+            if len(rim) < 3:
                 continue
             P = points[rim]
             center = P.mean(axis=0)
@@ -154,4 +161,4 @@ def split_parts(V, F, face_labels):
         faces = np.vstack([np.delete(faces, teeth, axis=0), *fill])
         used, faces = np.unique(faces, return_inverse=True)  # the tips of the teeth are gone
         parts.append((int(label), (points + move)[used], faces.reshape(-1, 3)))
-    return parts, n_filled, n_bent
+    return parts, n_filled, n_bent, n_open

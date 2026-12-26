@@ -21,6 +21,10 @@ are closest to the human ones on the validation meshes. To redo only that step f
 model, run: python src/train.py --tune-only
 """
 import argparse
+import ast
+import hashlib
+import inspect
+import json
 import multiprocessing
 import os
 import random
@@ -34,6 +38,7 @@ from scipy import sparse
 from scipy.stats import rankdata
 from torch import nn
 
+import feature_processing as fp
 from correction_network import (cut_examples, part_sums, remove_cuts, separation,
                                 train_correction_network)
 from feature_processing import (base_values, build_features, directional_features,
@@ -67,8 +72,6 @@ def compute_features(off_path):
       faces:    (m, 3) int array
       features: (n, 2) float32 array, columns = [mean curvature, local thickness]
     """
-    import feature_processing as fp
-
     _, F, curv, thick = fp.load_mesh_data(str(off_path))
     return F, np.column_stack([curv, thick]).astype(np.float32)
 
@@ -97,9 +100,7 @@ def boundary_target(faces, n_verts, seg_dir):
 # ---------------------------------------------------------------- mesh graph
 def read_mesh(mesh_id):
     """Return (vertices, faces) for a mesh."""
-    import igl
-
-    return igl.read_triangle_mesh(str(MESH_DIR / f"{mesh_id}.off"))
+    return fp.read_triangles(MESH_DIR / f"{mesh_id}.off")
 
 
 def blur_target(y, A, rings):
@@ -132,7 +133,7 @@ def load_mesh(mesh_id):
         return d["x"], d["y"]
     try:
         faces, x = compute_features(MESH_DIR / f"{mesh_id}.off")
-    except Exception as e:  # e.g. thickness grid too large
+    except Exception as e:
         print(f"  mesh {mesh_id}: feature computation failed ({e}), skipped")
         return None
     y = boundary_target(faces, x.shape[0], SEG_DIR / str(mesh_id))
@@ -252,12 +253,48 @@ def _run_pool(func, todo, workers, label):
             print(f"  [{done}/{len(todo)}] mesh {mesh_id} {label if ok else 'skipped'}")
 
 
+def cache_versions():
+    """
+    A short code for each kind of cache file, by file ending. It changes when the code or
+    settings that the files are made with change (comments and layout do not count).
+    """
+    thickness = [fp.read_triangles, fp.voxelize, fp.surface_distance, fp.voxel_local_thickness,
+                 fp.inscribed_ball_thickness, fp.sample_at_vertices, fp.compute_local_thickness,
+                 fp.local_thickness_scaled, boundary_target]
+    curvature = [fp.read_triangles, fp.compute_principal_curvatures, fp.principal_curvatures_scaled]
+    made_with = {
+        "npz": thickness,
+        "pc.npy": curvature,
+        "dir.npy": [*thickness, *curvature, fp.base_values, fp.directional_features, fp.DIRECTION_SCALES],
+        "spin.npz": [fp.read_triangles, fp.spin_images, fp.SPIN_IMAGES, fp.SPIN_BINS],
+    }
+
+    def describe(item):
+        return ast.unparse(ast.parse(inspect.getsource(item))) if callable(item) else repr(item)
+
+    return {ending: hashlib.sha256("\n".join(map(describe, items)).encode()).hexdigest()[:12]
+            for ending, items in made_with.items()}
+
+
+def remove_outdated_cache(ids):
+    """Delete the cache files that were made with other code or settings than the current."""
+    path, now = CACHE_DIR / "versions.json", cache_versions()
+    saved = json.loads(path.read_text()) if path.exists() else now
+    for ending, version in now.items():
+        if saved.get(ending) != version:
+            print(f"the code or settings behind the cached .{ending} files changed, making them again")
+            for i in ids:
+                (CACHE_DIR / f"{i}.{ending}").unlink(missing_ok=True)
+    path.write_text(json.dumps(now))
+
+
 def build_cache(ids, workers, use_directional=True, use_spin=True):
     """Compute and cache the per-vertex features, in parallel."""
     # Stop each worker's math libraries from also spawning threads (avoids oversubscription)
     for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
         os.environ.setdefault(var, "1")
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    remove_outdated_cache(ids)
 
     todo = [i for i in ids if not (CACHE_DIR / f"{i}.npz").exists()]
     if todo:
@@ -477,6 +514,8 @@ def fit(model, data, loss_fn, device, args, verbose=True):
                     print(f"early stop, best val loss {best_loss:.4f}")
                 break
 
+    if best_state is None:
+        raise SystemExit("training failed: the loss was never a number. Try a lower --lr")
     model.load_state_dict(best_state)
     return best_state
 
@@ -779,25 +818,45 @@ def tune_segmentation(model, ckpt, val_ids, test_ids, device, workers):
 
 
 # ---------------------------------------------------------------- main
+def number(kind, low, high=None):
+    """For argparse: a number (kind is int or float) from low to high, or a clear error."""
+    def parse(text):
+        value = kind(text)
+        if not (value >= low and (high is None or value <= high)):
+            raise argparse.ArgumentTypeError(
+                f"{text} is not {f'at least {low}' if high is None else f'from {low} to {high}'}")
+        return value
+    parse.__name__ = kind.__name__  # argparse shows it when the text is not a number at all
+    return parse
+
+
+def save_model(ckpt):
+    """Replace the saved model in one step, so an interrupted run cannot leave a broken one."""
+    MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = MODEL_PATH.with_suffix(".tmp")
+    torch.save(ckpt, tmp)
+    os.replace(tmp, MODEL_PATH)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--hidden", type=int, default=64, help="units per hidden layer")
-    ap.add_argument("--layers", type=int, default=1, help="number of hidden layers")
-    ap.add_argument("--epochs", type=int, default=100)
-    ap.add_argument("--lr", type=float, default=1e-3)
-    ap.add_argument("--batch-size", type=int, default=4096)
-    ap.add_argument("--patience", type=int, default=10)
-    ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--blur-rings", type=int, default=0,
+    ap.add_argument("--hidden", type=number(int, 0), default=64, help="units per hidden layer")
+    ap.add_argument("--layers", type=number(int, 1), default=1, help="number of hidden layers")
+    ap.add_argument("--epochs", type=number(int, 1), default=100)
+    ap.add_argument("--lr", type=number(float, 0), default=1e-3)
+    ap.add_argument("--batch-size", type=number(int, 1), default=4096)
+    ap.add_argument("--patience", type=number(int, 1), default=10)
+    ap.add_argument("--seed", type=number(int, 0), default=0)
+    ap.add_argument("--blur-rings", type=number(int, 0), default=0,
                     help="blur training targets over this many rings (0 = no blur)")
-    ap.add_argument("--boundary-weight", type=float, default=0.0,
+    ap.add_argument("--boundary-weight", type=number(float, 0), default=0.0,
                     help="extra weight for boundary vertices in training, which are rare: "
                          "0 = none, 1 = boundary and other vertices count equally in total")
-    ap.add_argument("--spin-patterns", type=int, default=16,
+    ap.add_argument("--spin-patterns", type=number(int, 0, fp.SPIN_BINS ** 2), default=16,
                     help="numbers used to describe each spin image (0 = no spin images)")
-    ap.add_argument("--tol-rings", type=int, default=2,
+    ap.add_argument("--tol-rings", type=number(int, 0), default=2,
                     help="tolerance in edges for tolerant precision/recall")
-    ap.add_argument("--workers", type=int, default=max(1, min(8, (os.cpu_count() or 2) // 2)),
+    ap.add_argument("--workers", type=number(int, 1), default=max(1, min(8, (os.cpu_count() or 2) // 2)),
                     help="processes for the first-run feature computation")
     ap.add_argument("--base-features-only", action="store_true",
                     help="use only curvature and thickness (no neighbor, directional or spin features)")
@@ -812,6 +871,12 @@ def main():
                     help="keep the saved model and only choose its segmentation settings again")
     args = ap.parse_args()
 
+    if args.tune_only:
+        ckpt = torch.load(MODEL_PATH, map_location="cpu", weights_only=False)
+        if "seed" not in ckpt:
+            print(f"this model does not say which seed it was trained with, assuming {args.seed}")
+        # the seed decides which meshes the model has not seen, so it has to be the same one
+        args.seed = ckpt.get("seed", args.seed)
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -824,7 +889,6 @@ def main():
     use_neighbors = not args.base_features_only
     use_directional = use_neighbors and not args.no_directional
     if args.tune_only:
-        ckpt = torch.load(MODEL_PATH, map_location="cpu", weights_only=False)
         use_directional = ckpt.get("use_directional", False)
     n_spin = 0 if args.base_features_only else args.spin_patterns
     build_cache(ids, args.workers, use_directional,
@@ -833,7 +897,7 @@ def main():
         model = make_model(ckpt["hidden"], ckpt["n_inputs"], ckpt.get("layers", 1)).to(device)
         model.load_state_dict(ckpt["state"])
         settings = tune_segmentation(model, ckpt, val_ids, test_ids, device, args.workers)
-        torch.save({**ckpt, **settings}, MODEL_PATH)
+        save_model({**ckpt, **settings})
         print(f"saved settings to {MODEL_PATH}")
         return
     print("loading cached features and mesh connectivity...")
@@ -873,9 +937,7 @@ def main():
     best_state = fit(model, data, loss_fn, device, args)
     ckpt = {"state": best_state, "hidden": args.hidden, "layers": args.layers, "mean": mean, "std": std,
             "n_inputs": n_inputs, "use_neighbors": use_neighbors,
-            "use_directional": use_directional, "spin_basis": basis}
-    MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(ckpt, MODEL_PATH)
+            "use_directional": use_directional, "spin_basis": basis, "seed": args.seed}
 
     # ---- strict results: train vs val vs test
     print("\n=== STRICT RESULTS (exact vertex match, against raw targets) ===")
@@ -899,7 +961,7 @@ def main():
     # Save the segmentation settings (cutoff as a logit) with the model so predict.py can use it.
     # `thr` above is only used for the vertex-level reports
     settings = tune_segmentation(model, ckpt, val_ids, test_ids, device, args.workers)
-    torch.save({**ckpt, **settings}, MODEL_PATH)
+    save_model({**ckpt, **settings})
 
     # ---- baseline: logistic regression
     if not args.no_baseline:

@@ -7,7 +7,7 @@ Usage (from the project root):
     python src/predict.py 47 --split            # also save every part as its own mesh
     python src/predict.py 47 --boundary         # also save the predicted boundary (debugging)
 
-Outputs go to predictions/<name>/ :
+Outputs go to predictions/<name>/ , with one value per point of the .ply files in the .npy files:
     <name>_prob.npy        boundary probability per vertex
     <name>_prob.ply        mesh colored by probability (blue = low, red = high)
     <name>_segments.npy    segment label per vertex
@@ -15,9 +15,12 @@ Outputs go to predictions/<name>/ :
     parts/<name>_part<label>.ply   one closed mesh per segment, holes filled    (with --split)
     <name>_boundary.ply    predicted boundary vertices in red, before gaps are closed:
                            what the segmentation starts from    (with --boundary)
+    source.txt             the mesh these results belong to. Another mesh with the same name
+                           gets <name>_2, and so on
 Open the .ply files in MeshLab, Blender, or any viewer that shows vertex colors.
 """
 import argparse
+import glob
 from pathlib import Path
 
 import numpy as np
@@ -29,7 +32,7 @@ from feature_processing import build_features, vertex_adjacency
 from correction_network import part_sums, remove_cuts
 from segmentation import segment_closed
 from split_parts import split_parts
-from train import MESH_DIR, MODEL_PATH, ROOT, dilate, face_labels, make_model, sigmoid
+from train import MESH_DIR, MODEL_PATH, ROOT, dilate, face_labels, make_model, number, sigmoid
 
 
 # ---------------------------------------------------------------- model
@@ -54,9 +57,8 @@ def predict_mesh(model, ckpt, mesh_path):
     Return (V, F, A, x, logits) for one mesh, with the input features x before
     standardizing. Vertices with non-finite features get logit -inf.
     """
-    V, F, _, thick = fp.load_mesh_data(str(mesh_path))
-    k_max, k_min = fp.principal_curvatures_scaled(V, F)
-    raw = fp.base_values(thick, k_max, k_min)
+    V, F = fp.read_triangles(mesh_path)
+    raw = fp.base_values(fp.local_thickness_scaled(V, F), *fp.principal_curvatures_scaled(V, F))
     ok = np.isfinite(raw).all(axis=1)
     A = vertex_adjacency(F, len(V))
     x = build_features(V, A, raw, ckpt.get("use_neighbors", False))
@@ -81,13 +83,13 @@ def choose_threshold(logits, ckpt, args):
     if args.top_fraction is not None:
         return float(np.quantile(logits[np.isfinite(logits)], 1 - args.top_fraction))
     if args.threshold is not None:
-        p = args.threshold
+        p = np.clip(args.threshold, 1e-12, 1 - 1e-12)  # 0 and 1 have no finite logit
         return float(np.log(p / (1 - p)))
     if ckpt.get("threshold") is not None:
         return float(ckpt["threshold"])
     print("warning: no saved threshold in the model file (retrain to get one). "
-          "Using probability 0.5, which is probably too low a bar. "
-          "Try --top-fraction 0.03 or --threshold.")
+          "Using probability 0.5, which can mark far too few or too many vertices. "
+          "Try --top-fraction 0.1.")
     return 0.0
 
 
@@ -133,6 +135,32 @@ def segment_from_boundary(boundary, A, close_rings, min_fraction):
 
 
 # ---------------------------------------------------------------- output
+def output_folder(out_dir, mesh_path):
+    """
+    Folder for the results, named after the mesh. source.txt inside says which mesh it belongs
+    to, so that another mesh with the same name gets a folder of its own: <name>_2, <name>_3...
+    """
+    source = mesh_path.resolve()
+    if source.is_relative_to(ROOT):  # still right after moving the project
+        source = source.relative_to(ROOT)
+    folder, n = out_dir / mesh_path.stem, 1
+    while (folder / "source.txt").exists() and (folder / "source.txt").read_text() != str(source):
+        n += 1
+        folder = out_dir / f"{mesh_path.stem}_{n}"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "source.txt").write_text(str(source))
+    return folder
+
+
+def remove_optional(folder, name):
+    """Delete what --split and --boundary saved in an earlier run: it would not match this one."""
+    (folder / f"{name}_boundary.ply").unlink(missing_ok=True)
+    for old in (folder / "parts").glob(f"{glob.escape(name)}_part*.ply"):
+        old.unlink()
+    if (folder / "parts").is_dir() and not any((folder / "parts").iterdir()):
+        (folder / "parts").rmdir()
+
+
 def heat_colors(prob):
     """Blue (low) to red (high), scaled by the 99.5th percentile of the probabilities."""
     top = np.percentile(prob, 99.5)
@@ -148,22 +176,22 @@ def write_ply(path, V, F, colors):
         f.write("property uchar red\nproperty uchar green\nproperty uchar blue\n")
         f.write(f"element face {len(F)}\nproperty list uchar int vertex_indices\n")
         f.write("end_header\n")
-        np.savetxt(f, np.column_stack([V, colors]), fmt="%.6f %.6f %.6f %d %d %d")
+        np.savetxt(f, np.column_stack([V, colors]), fmt="%.9g %.9g %.9g %d %d %d")
         np.savetxt(f, np.column_stack([np.full(len(F), 3), F]), fmt="%d %d %d %d")
 
 
 def write_parts(folder, name, V, F, labels, palette):
     """Save every segment as a closed mesh of its own, in its color from <name>_segments.ply."""
     folder.mkdir(exist_ok=True)
-    for old in folder.glob(f"{name}_part*.ply"):  # an earlier run may have had more parts
-        old.unlink()
-    parts, n_filled, n_bent = split_parts(V, F, face_labels(F, labels))
+    parts, n_filled, n_bent, n_open = split_parts(V, F, face_labels(F, labels))
     for label, points, faces in parts:
         write_ply(folder / f"{name}_part{label}.ply", points, faces,
                   np.tile(palette[label], (len(points), 1)))
     print(f"split into {len(parts)} parts, {n_filled} holes filled, saved to {folder}")
     if n_bent:
         print(f"  holes that bend too much for a flat filling: {n_bent} (closed, but not flat)")
+    if n_open:
+        print(f"  openings left because the mesh already had them: {n_open}")
 
 
 # ---------------------------------------------------------------- main
@@ -171,9 +199,9 @@ def main():
     ap = argparse.ArgumentParser(description="Predict mesh boundaries with the trained model.")
     ap.add_argument("mesh", help="benchmark mesh number (e.g. 47) or path to an .off file")
     ap.add_argument("--model", type=Path, default=MODEL_PATH)
-    ap.add_argument("--threshold", type=float, default=None,
+    ap.add_argument("--threshold", type=number(float, 0, 1), default=None,
                     help="boundary probability cutoff (0 to 1), overrides the saved one")
-    ap.add_argument("--top-fraction", type=float, default=None,
+    ap.add_argument("--top-fraction", type=number(float, 0, 1), default=None,
                     help="flag this share of vertices as boundary instead (e.g. 0.03)")
     ap.add_argument("--split", action="store_true",
                     help="also save every part as its own mesh file, with the holes left by "
@@ -184,14 +212,14 @@ def main():
     ap.add_argument("--segment-method", choices=["closed", "simple"], default="closed",
                     help="closed: complete gaps in the boundary so every segment is enclosed; "
                          "simple: remove the boundary and take the connected pieces")
-    ap.add_argument("--max-gap", type=float, default=0.3,
+    ap.add_argument("--max-gap", type=number(float, 0), default=0.3,
                     help="closed method: largest boundary gap to close, as a fraction of mesh size")
-    ap.add_argument("--cut-level", type=float, default=None,
+    ap.add_argument("--cut-level", type=number(float, 0, 1), default=None,
                     help="closed method: remove cuts that score below this (0 to 1, 0 keeps all). "
                          "Default: the value saved with the model")
-    ap.add_argument("--close-rings", type=int, default=1,
+    ap.add_argument("--close-rings", type=number(int, 0), default=1,
                     help="simple method: grow the boundary by this many rings before segmenting")
-    ap.add_argument("--min-segment", type=float, default=0.01,
+    ap.add_argument("--min-segment", type=number(float, 0, 1), default=0.01,
                     help="segments smaller than this share of vertices are merged away")
     ap.add_argument("--out-dir", type=Path, default=ROOT / "predictions")
     args = ap.parse_args()
@@ -212,9 +240,9 @@ def main():
     print(f"{len(V)} vertices, threshold probability {sigmoid(thr):.3f}, "
           f"{boundary.sum()} flagged as boundary ({100 * boundary.mean():.1f}%)")
 
-    name = mesh_path.stem
-    out = args.out_dir / name
-    out.mkdir(parents=True, exist_ok=True)
+    out = output_folder(args.out_dir, mesh_path)
+    name = out.name
+    remove_optional(out, name)
 
     np.save(out / f"{name}_prob.npy", prob)
     write_ply(out / f"{name}_prob.ply", V, F, heat_colors(prob))
