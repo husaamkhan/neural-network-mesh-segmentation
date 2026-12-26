@@ -19,14 +19,15 @@ from segmentation import boundary_strength, mesh_edges
 HIDDEN = 32
 MEMBERS = 5  # networks trained from different random starts, scores averaged
 N_BINS = 10  # histogram of boundary strength along a cut
+DIRECTIONAL = slice(18, 24)  # where feature_names() has the wider directional features
 
 
 # ---------------------------------------------------------------- describing cuts
 def part_sums(labels, V, F, A, x, logits, thr):
     """
     Everything the cut features need, as sums, so that merging two segments is just adding.
-      x: the model's input features for the mesh, before standardizing (the first three
-         columns are the base values, the last six the wider directional features)
+      x: the model's input features for the mesh, before standardizing. Uses the base
+         values (first three columns) and the wider directional features (DIRECTIONAL)
     Returns (parts, borders):
       parts:   (k, 12) sums over each segment, weighted by surface area
       borders: (k, k, 22) sums over each border, weighted by length
@@ -50,7 +51,7 @@ def part_sums(labels, V, F, A, x, logits, thr):
     cut = labels[u] != labels[v]
     u, v, length = u[cut], v[cut], length[cut] / diag
     s = 0.5 * (strength[u] + strength[v])
-    shape = np.column_stack([np.clip(x[:, :2], -200, 200), log_thickness, x[:, -6:]])
+    shape = np.column_stack([np.clip(x[:, :2], -200, 200), log_thickness, x[:, DIRECTIONAL]])
     bins = np.eye(N_BINS)[np.minimum((s * N_BINS).astype(int), N_BINS - 1)]
     values = np.column_stack([np.ones(len(u)), s, s > 0.5, bins, 0.5 * (shape[u] + shape[v])])
     borders = np.zeros((k, k, values.shape[1]))

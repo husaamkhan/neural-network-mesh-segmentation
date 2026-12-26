@@ -4,10 +4,11 @@ on the Princeton Segmentation Benchmark.
 
 Input:  per-vertex features: max and min principal curvature and local thickness, plus how each differs
         from the surrounding vertices at two scales (see build_features) and how each
-        changes from one side of the vertex to the other (see directional_features)
+        changes from one side of the vertex to the other (see directional_features), and
+        the shape of the surface around the vertex (see spin_images)
 Target: fraction of human segmentations that put a boundary at the vertex (0 to 1),
         optionally blurred over neighboring vertices (--blur-rings)
-Model:  inputs -> hidden (ReLU) -> 1, trained with Adam and BCEWithLogitsLoss
+Model:  inputs -> hidden layers (ReLU) -> 1, trained with Adam and BCEWithLogitsLoss
 
 Evaluation reports strict per-vertex metrics and tolerant metrics, where a
 prediction within --tol-rings edges of a true boundary counts as a match.
@@ -32,12 +33,12 @@ import torch
 from scipy import sparse
 from scipy.stats import rankdata
 from torch import nn
-from torch.utils.data import BatchSampler, DataLoader, RandomSampler, TensorDataset
 
 from correction_network import (cut_examples, part_sums, remove_cuts, separation,
                                 train_correction_network)
 from feature_processing import (base_values, build_features, directional_features,
-                                feature_names, principal_curvatures_scaled, vertex_adjacency)
+                                feature_names, fit_spin_basis, principal_curvatures_scaled,
+                                spin_features, spin_images, vertex_adjacency)
 from segmentation import segment_closed
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -180,12 +181,42 @@ def load_directional(mesh_id, V, F, raw):
     return d
 
 
-def mesh_features(mesh_id, V, F, thickness, use_neighbors, use_directional):
-    """All model inputs for one benchmark mesh, and which vertices have finite values."""
+def load_spin(mesh_id, V, F):
+    """Return the spin images of a mesh, computing and caching on first use."""
+    path = CACHE_DIR / f"{mesh_id}.spin.npz"
+    if path.exists():
+        images = np.load(path)["images"]
+        if len(images) == len(V):
+            return images
+    images = spin_images(V, F)
+    tmp = CACHE_DIR / f"{mesh_id}.spin.tmp.npz"
+    np.savez_compressed(tmp, images=images)
+    os.replace(tmp, path)
+    return images
+
+
+def spin_basis(train_ids, n_patterns, per_mesh=800):
+    """Fit the patterns that describe the spin images, on some vertices of every training mesh."""
+    rng = np.random.default_rng(0)
+    samples = []
+    for i in train_ids:
+        if load_mesh(i) is not None:
+            images = load_spin(i, *read_mesh(i))
+            samples.append(images[rng.choice(len(images), per_mesh)])
+    return fit_spin_basis(np.concatenate(samples), n_patterns)
+
+
+def mesh_features(mesh_id, V, F, thickness, use_neighbors, use_directional, basis=None):
+    """
+    All model inputs for one benchmark mesh, and which vertices have finite values.
+    basis: from spin_basis(), or None to leave out the spin images
+    """
     raw = base_values(thickness, *load_curvatures(mesh_id, V, F).T)
     x = build_features(V, vertex_adjacency(F, len(V)), raw, use_neighbors)
     if use_directional:
         x = np.hstack([x, load_directional(mesh_id, V, F, raw)])
+    if basis is not None:
+        x = np.hstack([x, spin_features(load_spin(mesh_id, V, F), basis)])
     return x, np.isfinite(raw).all(axis=1)
 
 
@@ -194,6 +225,12 @@ def _directional_one(mesh_id):
     V, F = read_mesh(mesh_id)
     thickness = load_mesh(mesh_id)[0][:, 1]
     load_directional(mesh_id, V, F, base_values(thickness, *load_curvatures(mesh_id, V, F).T))
+    return mesh_id
+
+
+def _spin_one(mesh_id):
+    """Worker: compute and cache spin images for one mesh."""
+    load_spin(mesh_id, *read_mesh(mesh_id))
     return mesh_id
 
 
@@ -215,7 +252,7 @@ def _run_pool(func, todo, workers, label):
             print(f"  [{done}/{len(todo)}] mesh {mesh_id} {label if ok else 'skipped'}")
 
 
-def build_cache(ids, workers, use_directional=True):
+def build_cache(ids, workers, use_directional=True, use_spin=True):
     """Compute and cache the per-vertex features, in parallel."""
     # Stop each worker's math libraries from also spawning threads (avoids oversubscription)
     for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
@@ -237,15 +274,17 @@ def build_cache(ids, workers, use_directional=True):
     else:
         print("all principal curvatures already cached")
 
-    if not use_directional:
-        return
-    todo = [i for i in ids if (CACHE_DIR / f"{i}.npz").exists()
-            and not (CACHE_DIR / f"{i}.dir.npy").exists()]
-    if todo:
-        print(f"computing directional features for {len(todo)} meshes with {workers} workers...")
-        _run_pool(_directional_one, todo, workers, "ok")
-    else:
-        print("all directional features already cached")
+    for use, suffix, func, label in ((use_directional, "dir.npy", _directional_one, "directional features"),
+                                     (use_spin, "spin.npz", _spin_one, "spin images")):
+        if not use:
+            continue
+        todo = [i for i in ids if (CACHE_DIR / f"{i}.npz").exists()
+                and not (CACHE_DIR / f"{i}.{suffix}").exists()]
+        if todo:
+            print(f"computing {label} for {len(todo)} meshes with {workers} workers...")
+            _run_pool(func, todo, workers, "ok")
+        else:
+            print(f"all {label} already cached")
 
 
 def split_ids(ids, seed, train_frac=0.7, val_frac=0.15):
@@ -265,7 +304,7 @@ def split_ids(ids, seed, train_frac=0.7, val_frac=0.15):
     return train, val, test
 
 
-def stack(ids, name, blur_rings, keep_graph, use_neighbors, use_directional):
+def stack(ids, name, blur_rings, keep_graph, use_neighbors, use_directional, basis=None):
     """
     Load all meshes in `ids` into one set of arrays.
       x:   features (see mesh_features)    y:  raw target (used for all metrics)
@@ -288,7 +327,7 @@ def stack(ids, name, blur_rings, keep_graph, use_neighbors, use_directional):
         A = vertex_adjacency(faces, n)
         yt = blur_target(y, A, blur_rings) if blur_rings > 0 else y
         # cached column 1 is thickness
-        x, ok = mesh_features(i, V, faces, x[:, 1], use_neighbors, use_directional)
+        x, ok = mesh_features(i, V, faces, x[:, 1], use_neighbors, use_directional, basis)
         dropped += int((~ok).sum())  # drop vertices with NaN/inf features
         xs.append(x[ok])
         ys.append(y[ok])
@@ -369,10 +408,14 @@ def sigmoid(z):
 
 
 # ---------------------------------------------------------------- model / training
-def make_model(hidden, n_inputs):
+def make_model(hidden, n_inputs, layers=1):
     if hidden == 0:  # logistic regression baseline
         return nn.Linear(n_inputs, 1)
-    return nn.Sequential(nn.Linear(n_inputs, hidden), nn.ReLU(), nn.Linear(hidden, 1))
+    parts = []
+    for _ in range(layers):
+        parts += [nn.Linear(n_inputs, hidden), nn.ReLU()]
+        n_inputs = hidden
+    return nn.Sequential(*parts, nn.Linear(hidden, 1))
 
 
 @torch.no_grad()
@@ -393,34 +436,36 @@ def fit(model, data, loss_fn, device, args, verbose=True):
     """
     Train with Adam and early stopping on validation loss. Loads the best weights.
     data = (x_train, target_train, x_val, target_val, raw_target_val)
+    The training rows must already be in random order. They are read in blocks, in a new
+    order every epoch, which is several times faster than picking rows one by one.
     """
     x_tr, yt_tr, x_va, yt_va, y_va = data
     true_va = y_va >= 0.5
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
-    dataset = TensorDataset(torch.from_numpy(x_tr), torch.from_numpy(yt_tr))
-    # Fetch each batch in one go: much faster than one vertex at a time, same batches
-    loader = DataLoader(dataset, batch_size=None, sampler=BatchSampler(
-        RandomSampler(dataset), args.batch_size, drop_last=False))
+    x_tr, yt_tr = torch.from_numpy(x_tr), torch.from_numpy(yt_tr)
+    n_batches = max(1, (len(x_tr) - 1) // args.batch_size)
+    spare = max(0, len(x_tr) - n_batches * args.batch_size)
 
     best_loss, best_state, bad_epochs = float("inf"), None, 0
     for epoch in range(1, args.epochs + 1):
         model.train()
         total = 0.0
-        for xb, yb in loader:
-            xb, yb = xb.to(device), yb.to(device)
+        first = int(torch.randint(spare + 1, (1,)))  # so the blocks differ between epochs
+        for b in torch.randperm(n_batches).tolist():
+            rows = slice(first + b * args.batch_size, first + (b + 1) * args.batch_size)
+            xb, yb = x_tr[rows].to(device), yt_tr[rows].to(device)
             opt.zero_grad()
             loss = loss_fn(model(xb).squeeze(1), yb)
             loss.backward()
             opt.step()
-            total += loss.item() * len(xb)
-        train_loss = total / len(x_tr)
+            total += loss.item()
+        train_loss = total / n_batches
 
         val_loss, logits = evaluate(model, x_va, yt_va, loss_fn, device)
         if verbose:
-            p, r, f = prf(logits >= 0, true_va)  # logit >= 0 is probability >= 0.5
             ap = curve_metrics(logits, true_va, quick=True)["ap"]
             print(f"epoch {epoch:3d}  train {train_loss:.4f}  val {val_loss:.4f}  "
-                  f"strict P {p:.3f} R {r:.3f} F1 {f:.3f}  AP {ap:.4f}")
+                  f"AP {ap:.4f}")
 
         if val_loss < best_loss:
             best_loss, bad_epochs = val_loss, 0
@@ -508,8 +553,7 @@ def split_report(name, logits, y):
     true = y >= 0.5
     base = true.mean()
     m = curve_metrics(logits, true)
-    p, r, f = prf(logits >= 0, true)
-    print(f"  {name:5s} base {base:.4f} | at 0.5: P {p:.3f} R {r:.3f} F1 {f:.3f} | "
+    print(f"  {name:5s} base {base:.4f} | "
           f"AP {m['ap']:.4f} ({m['ap'] / base:.1f}x base) AUC {m['auc']:.3f} | "
           f"best F1 {m['best_f1']:.3f}")
     return m
@@ -573,7 +617,7 @@ def mesh_logits(model, ckpt, mesh_id, device):
     x, _ = load_mesh(mesh_id)
     V, F = read_mesh(mesh_id)
     x, ok = mesh_features(mesh_id, V, F, x[:, 1], ckpt["use_neighbors"],
-                          ckpt.get("use_directional", False))
+                          ckpt.get("use_directional", False), ckpt.get("spin_basis"))
     x = ((x - ckpt["mean"]) / ckpt["std"]).astype(np.float32)
     logits = np.full(len(x), -np.inf, dtype=np.float32)
     logits[ok] = predict_logits(model, x[ok], device)
@@ -604,7 +648,7 @@ def load_inputs(mesh_id, ckpt):
     """Return (V, F, x) with the model inputs x before standardizing."""
     V, F = read_mesh(mesh_id)
     x, _ = mesh_features(mesh_id, V, F, load_mesh(mesh_id)[0][:, 1], ckpt["use_neighbors"],
-                         ckpt.get("use_directional", False))
+                         ckpt.get("use_directional", False), ckpt.get("spin_basis"))
     return V, F, x
 
 
@@ -636,7 +680,7 @@ def _train_fold(job):
          for k in ("x", "yt", "fold", "xv", "ytv", "yv")}
     keep = d["fold"] != fold
     data = (d["x"][keep], d["yt"][keep], *(np.array(d[k]) for k in ("xv", "ytv", "yv")))
-    model = make_model(args.hidden, n_inputs)
+    model = make_model(args.hidden, n_inputs, args.layers)
     return fit(model, data, nn.BCEWithLogitsLoss(pos_weight=torch.tensor([pos_weight])), "cpu",
                args, verbose=False)
 
@@ -644,7 +688,7 @@ def _train_fold(job):
 def _cut_examples(job):
     """Worker: training examples for the correction network from one mesh."""
     mesh_id, ckpt, thresholds, seed = job
-    model = make_model(ckpt["hidden"], ckpt["n_inputs"])
+    model = make_model(ckpt["hidden"], ckpt["n_inputs"], ckpt.get("layers", 1))
     model.load_state_dict(ckpt["state"])
     logits = mesh_logits(model, ckpt, mesh_id, "cpu")
     V, F, x = load_inputs(mesh_id, ckpt)
@@ -666,7 +710,8 @@ def build_correction_network(ckpt, tr, va, val_logits, pos_weight, args):
     each group is segmented by a boundary network trained without it.
     """
     print("\n=== CORRECTION NETWORK (which cuts to keep) ===")
-    train_ids, val_ids = (list(dict.fromkeys(d["mesh"].tolist())) for d in (tr, va))
+    # sorted by number, so every category is spread over all groups
+    train_ids, val_ids = (np.unique(d["mesh"]).tolist() for d in (tr, va))
     fold_of = {i: k % CUT_FOLDS for k, i in enumerate(train_ids)}
     thresholds = [float(np.quantile(val_logits, 1 - f)) for f in CUT_TRAIN_FRACTIONS]
     spawn = multiprocessing.get_context("spawn")
@@ -736,20 +781,26 @@ def tune_segmentation(model, ckpt, val_ids, test_ids, device, workers):
 # ---------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--hidden", type=int, default=64)
+    ap.add_argument("--hidden", type=int, default=64, help="units per hidden layer")
+    ap.add_argument("--layers", type=int, default=1, help="number of hidden layers")
     ap.add_argument("--epochs", type=int, default=100)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--batch-size", type=int, default=4096)
     ap.add_argument("--patience", type=int, default=10)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--blur-rings", type=int, default=2,
+    ap.add_argument("--blur-rings", type=int, default=0,
                     help="blur training targets over this many rings (0 = no blur)")
+    ap.add_argument("--boundary-weight", type=float, default=0.0,
+                    help="extra weight for boundary vertices in training, which are rare: "
+                         "0 = none, 1 = boundary and other vertices count equally in total")
+    ap.add_argument("--spin-patterns", type=int, default=16,
+                    help="numbers used to describe each spin image (0 = no spin images)")
     ap.add_argument("--tol-rings", type=int, default=2,
                     help="tolerance in edges for tolerant precision/recall")
     ap.add_argument("--workers", type=int, default=max(1, min(8, (os.cpu_count() or 2) // 2)),
                     help="processes for the first-run feature computation")
     ap.add_argument("--base-features-only", action="store_true",
-                    help="use only curvature and thickness (no neighbor or directional features)")
+                    help="use only curvature and thickness (no neighbor, directional or spin features)")
     ap.add_argument("--no-directional", action="store_true",
                     help="leave out the directional features")
     ap.add_argument("--no-correction-network", action="store_true",
@@ -775,21 +826,27 @@ def main():
     if args.tune_only:
         ckpt = torch.load(MODEL_PATH, map_location="cpu", weights_only=False)
         use_directional = ckpt.get("use_directional", False)
-    build_cache(ids, args.workers, use_directional)
+    n_spin = 0 if args.base_features_only else args.spin_patterns
+    build_cache(ids, args.workers, use_directional,
+                ckpt.get("spin_basis") is not None if args.tune_only else n_spin > 0)
     if args.tune_only:
-        model = make_model(ckpt["hidden"], ckpt["n_inputs"]).to(device)
+        model = make_model(ckpt["hidden"], ckpt["n_inputs"], ckpt.get("layers", 1)).to(device)
         model.load_state_dict(ckpt["state"])
         settings = tune_segmentation(model, ckpt, val_ids, test_ids, device, args.workers)
         torch.save({**ckpt, **settings}, MODEL_PATH)
         print(f"saved settings to {MODEL_PATH}")
         return
     print("loading cached features and mesh connectivity...")
-    names = feature_names(use_neighbors, use_directional)
+    basis = spin_basis(train_ids, n_spin) if n_spin else None
+    names = feature_names(use_neighbors, use_directional, n_spin)
     n_inputs = len(names)
     print(f"{n_inputs} input features")
-    tr = stack(train_ids, "train", args.blur_rings, False, use_neighbors, use_directional)
-    va = stack(val_ids, "val", args.blur_rings, True, use_neighbors, use_directional)
-    te = stack(test_ids, "test", args.blur_rings, True, use_neighbors, use_directional)
+    tr = stack(train_ids, "train", args.blur_rings, False, use_neighbors, use_directional, basis)
+    va = stack(val_ids, "val", args.blur_rings, True, use_neighbors, use_directional, basis)
+    te = stack(test_ids, "test", args.blur_rings, True, use_neighbors, use_directional, basis)
+    order = np.random.default_rng(args.seed).permutation(len(tr["y"]))  # see fit()
+    for k in ("x", "y", "yt", "cat", "mesh"):
+        tr[k] = tr[k][order]
 
     base_rate_report({"train": tr["y"], "val": va["y"], "test": te["y"]},
                      blurred=tr["yt"] if args.blur_rings > 0 else None)
@@ -802,21 +859,21 @@ def main():
 
     single_feature_report(va["x"], va["y"], "validation", names)
 
-    # Boundaries are rare, so weight them up in the loss
+    # Boundaries are rare, so they can be weighted up in the loss
     pos = float(tr["yt"].mean())
-    pos_weight = torch.tensor([(1 - pos) / pos], device=device)
+    pos_weight = torch.tensor([((1 - pos) / pos) ** args.boundary_weight], device=device)
     loss_fn = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
     print(f"\npos_weight: {pos_weight.item():.1f}  blur rings: {args.blur_rings}  "
           f"tolerance rings: {args.tol_rings}")
 
     # ---- main model
-    print(f"\n=== TRAINING {args.hidden}-hidden network ===")
+    print(f"\n=== TRAINING network: {args.layers} hidden layer(s) of {args.hidden} ===")
     data = (tr["x"], tr["yt"], va["x"], va["yt"], va["y"])
-    model = make_model(args.hidden, n_inputs).to(device)
+    model = make_model(args.hidden, n_inputs, args.layers).to(device)
     best_state = fit(model, data, loss_fn, device, args)
-    ckpt = {"state": best_state, "hidden": args.hidden, "mean": mean, "std": std,
+    ckpt = {"state": best_state, "hidden": args.hidden, "layers": args.layers, "mean": mean, "std": std,
             "n_inputs": n_inputs, "use_neighbors": use_neighbors,
-            "use_directional": use_directional}
+            "use_directional": use_directional, "spin_basis": basis}
     MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
     torch.save(ckpt, MODEL_PATH)
 

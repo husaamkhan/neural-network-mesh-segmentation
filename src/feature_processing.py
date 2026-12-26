@@ -8,6 +8,9 @@ from scipy.spatial import cKDTree
 NEIGHBOR_SCALES = (0.02, 0.06)
 # Radii for the directional features, also as a fraction of the mesh diagonal
 DIRECTION_SCALES = (0.03, 0.08)
+# Radius (fraction of the mesh diagonal) and number of surface points for each spin image
+SPIN_IMAGES = ((0.05, 20000), (0.15, 5000))
+SPIN_BINS = 8  # each spin image is SPIN_BINS x SPIN_BINS
 BASE_FEATURES = ["max principal curvature", "min principal curvature", "local thickness"]
 
 
@@ -241,7 +244,66 @@ def directional_features(V, F, x, chunk=1000):
     return np.nan_to_num(out).astype(np.float32)
 
 
-def feature_names(use_neighbors, use_directional=False):
+def spin_images(V, F, chunk=500):
+    """
+    The shape of the surface around each vertex, as small pictures. Points spread evenly
+    over the surface are sorted into a grid by two distances: how far they are from the
+    line through the vertex along its normal, and how far above or below the vertex. This
+    does not depend on how the mesh is turned.
+    Returns (n, len(SPIN_IMAGES), SPIN_BINS ** 2) bytes: 0 = no surface there, 255 = all of it.
+    """
+    n, bins = len(V), SPIN_BINS
+    P = V / np.linalg.norm(V.max(axis=0) - V.min(axis=0))
+    N = np.nan_to_num(igl.per_vertex_normals(V, F))
+    corners = P[F]
+    area = np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1)
+    rng = np.random.default_rng(0)  # the same mesh always gets the same points
+    out = np.zeros((n, len(SPIN_IMAGES), bins * bins), dtype=np.uint8)
+    for k, (radius, n_points) in enumerate(SPIN_IMAGES):
+        face = rng.choice(len(F), n_points, p=area / area.sum())
+        w = rng.random((n_points, 2))
+        outside = w.sum(axis=1) > 1
+        w[outside] = 1 - w[outside]
+        a, b, c = corners[face].transpose(1, 0, 2)
+        points = a + w[:, :1] * (b - a) + w[:, 1:] * (c - a)
+        tree = cKDTree(points)
+        for s in range(0, n, chunk):
+            v = np.arange(s, min(s + chunk, n))
+            near = cKDTree(P[v]).sparse_distance_matrix(tree, radius, output_type="coo_matrix")
+            i, j = near.row, near.col
+            offset = points[j] - P[v][i]
+            height = np.sum(offset * N[v][i], axis=1)
+            side = np.sqrt(np.maximum(np.sum(offset ** 2, axis=1) - height ** 2, 0))
+            row = np.minimum((side / radius * bins).astype(int), bins - 1)
+            col = np.clip(((height / radius + 1) / 2 * bins).astype(int), 0, bins - 1)
+            counts = np.bincount((i * bins + row) * bins + col, minlength=len(v) * bins * bins)
+            counts = counts.reshape(len(v), -1)
+            share = counts / np.maximum(counts.sum(axis=1, keepdims=True), 1)
+            out[v, k] = np.round(255 * np.sqrt(share))
+    return out
+
+
+def fit_spin_basis(samples, n_components):
+    """
+    Find the few patterns that best describe the spin images (principal component analysis).
+      samples: (m, len(SPIN_IMAGES), SPIN_BINS ** 2) from spin_images()
+    Returns {"mean", "patterns"} for spin_features().
+    """
+    samples = samples / 255.0
+    mean, patterns = samples.mean(axis=0), []
+    for k in range(samples.shape[1]):
+        _, vectors = np.linalg.eigh(np.cov((samples[:, k] - mean[k]).T))
+        patterns.append(vectors[:, ::-1][:, :n_components])
+    return {"mean": mean, "patterns": np.stack(patterns)}
+
+
+def spin_features(images, basis):
+    """Describe each spin image by how much of each pattern it has. Returns (n, 2 * patterns)."""
+    return np.hstack([(images[:, k] / 255.0 - basis["mean"][k]) @ basis["patterns"][k]
+                      for k in range(images.shape[1])]).astype(np.float32)
+
+
+def feature_names(use_neighbors, use_directional=False, n_spin=0):
     names = list(BASE_FEATURES)
     if use_neighbors:
         for s in NEIGHBOR_SCALES:
@@ -251,6 +313,8 @@ def feature_names(use_neighbors, use_directional=False):
         for s in DIRECTION_SCALES:
             for n in ("log thickness", "max curvature", "min curvature"):
                 names += [f"{n}, {kind} difference (radius {s:g})" for kind in ("side", "axis")]
+    for radius, _ in SPIN_IMAGES if n_spin else ():
+        names += [f"spin image (radius {radius:g}), pattern {i + 1}" for i in range(n_spin)]
     return names
 
 

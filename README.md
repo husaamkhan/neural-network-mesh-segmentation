@@ -49,21 +49,24 @@ python src/predict.py 47 --split         # also save each part as its own file
 
 | Option | What it does | Default |
 |---|---|---|
-| `--hidden` | Size of the network | 64 |
+| `--hidden` | Size of each hidden layer in the network | 64 |
+| `--layers` | Number of hidden layers | 1 |
 | `--epochs` | Most passes over the training data | 100 |
 | `--patience` | Stop after this many passes without improvement | 10 |
 | `--lr` | Learning rate | 0.001 |
 | `--batch-size` | Points per training step | 4096 |
 | `--seed` | Random seed, which also decides the training and test meshes | 0 |
 | `--workers` | Number of processes to run at once | half the CPU cores, up to 8 |
-| `--blur-rings` | How far to soften the human boundaries for training | 2 |
+| `--blur-rings` | How far to soften the human boundaries for training | 0 |
+| `--boundary-weight` | Extra weight for boundary points in training, which are rare (0 = none, 1 = balanced) | 0 |
+| `--spin-patterns` | Amount of detail kept from each spin image (0 = no spin images) | 16 |
 | `--tol-rings` | How close a boundary point must be to count as correct in the reports | 2 |
 | `--tune-only` | Keep the trained model and only choose its cutoffs again | off |
 | `--no-correction-network` | Do not train the network that removes bad cuts | off |
 | `--no-directional` | Leave out the directional features | off |
-| `--base-features-only` | Use only curvature and thickness | off |
+| `--base-features-only` | Use only curvature and thickness, without directional features or spin images | off |
 | `--no-baseline` | Skip the simple model trained for comparison | off |
 
 ## How it works
 
-The program measures how curved and how thick the shape is around every point of the mesh. A small neural network uses this to mark the points where a person would likely cut. These marks often have gaps, so the next step closes them into full loops, which divide the mesh into parts. A second small network then checks each cut and removes the ones people would probably not make. If you ask for separate files, each part is cut out and its holes are covered with a flat surface.
+The program measures how curved and how thick the shape is around every point of the mesh. It also makes spin images, which are small pictures of the surface around each point. A small neural network uses all of this to mark the points where a person would likely cut. These marks often have gaps, so the next step closes them into full loops, which divide the mesh into parts. A second small network then checks each cut and removes the ones people would probably not make. If you ask for separate files, each part is cut out and its holes are covered with a flat surface.

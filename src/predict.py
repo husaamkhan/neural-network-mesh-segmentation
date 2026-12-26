@@ -43,7 +43,7 @@ def resolve_mesh(arg):
 def load_model(path):
     # weights_only=False because the checkpoint also holds numpy arrays (mean, std)
     ckpt = torch.load(path, map_location="cpu", weights_only=False)
-    model = make_model(ckpt["hidden"], ckpt.get("n_inputs", 2))
+    model = make_model(ckpt["hidden"], ckpt.get("n_inputs", 2), ckpt.get("layers", 1))
     model.load_state_dict(ckpt["state"])
     model.eval()
     return model, ckpt
@@ -62,6 +62,8 @@ def predict_mesh(model, ckpt, mesh_path):
     x = build_features(V, A, raw, ckpt.get("use_neighbors", False))
     if ckpt.get("use_directional", False):
         x = np.hstack([x, fp.directional_features(V, F, raw)])
+    if ckpt.get("spin_basis") is not None:
+        x = np.hstack([x, fp.spin_features(fp.spin_images(V, F), ckpt["spin_basis"])])
     if x.shape[1] != ckpt["n_inputs"]:
         raise SystemExit(f"model expects {ckpt['n_inputs']} features but this code builds "
                          f"{x.shape[1]}: retrain with train.py")
