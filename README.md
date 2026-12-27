@@ -20,7 +20,7 @@ pip install numpy scipy torch libigl
 
 ## Usage
 
-Run everything from the project folder. The trained model is not included, so train it once before your first prediction. Results are saved in `predictions/<name>/`, where `<name>_segments.ply` is the model with its parts colored. You can open it using 3D rendering software such as MeshLab or Blender.
+Run everything from the project folder. The trained model is not included, so train it once before your first prediction. Results are saved in `predictions/<name>/`, where `<name>_segments.ply` is the model with its parts colored. You can open it using 3D rendering software such as MeshLab or Blender. If another mesh has the same name, its results go in `<name>_2`.
 
 ```bash
 python src/train.py                      # train the model
@@ -59,7 +59,7 @@ python src/predict.py 47 --split         # also save each part as its own file
 | `--workers` | Number of processes to run at once | half the CPU cores, up to 8 |
 | `--blur-rings` | How far to soften the human boundaries for training | 0 |
 | `--boundary-weight` | Extra weight for boundary points in training, which are rare (0 = none, 1 = balanced) | 0 |
-| `--spin-patterns` | Amount of detail kept from each spin image (0 = no spin images) | 16 |
+| `--spin-patterns` | Amount of detail kept from each spin image (up to 64, 0 = no spin images) | 16 |
 | `--tol-rings` | How close a boundary point must be to count as correct in the reports | 2 |
 | `--tune-only` | Keep the trained model and only choose its cutoffs again | off |
 | `--no-correction-network` | Do not train the network that removes bad cuts | off |
